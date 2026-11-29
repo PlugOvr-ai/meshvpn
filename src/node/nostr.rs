@@ -482,6 +482,8 @@ pub(super) struct Put {
     pub ok: usize,
     pub tried: usize,
     pub error: Option<String>,
+    /// Why each relay that didn't take it didn't.
+    pub failed: Vec<String>,
 }
 
 /// Puts `value` at `place` on all relays (at once).
@@ -507,6 +509,7 @@ pub(super) async fn put(relays: &[String], socks: Option<String>, place: &Place,
             Ok(Err(e)) => {
                 debug!("nostr: {e:#}");
                 out.error = Some(format!("{e:#}"));
+                out.failed.push(format!("{e:#}"));
             }
             Err(_) => {}
         }

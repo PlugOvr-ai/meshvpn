@@ -45,6 +45,8 @@ const LOOKUPS_PER_ROUND: usize = 4;
 const MAX_AGE_MS: u64 = 75 * 60 * 1000;
 /// An entry stored at fewer DHT nodes is put again soon.
 const MIN_STORED: u32 = 8;
+/// An entry taken by fewer Nostr relays is put again soon.
+const MIN_RELAYS: usize = 3;
 /// Addresses found are tried for this long.
 pub(super) const HINT_TTL: Duration = Duration::from_secs(2 * 3600);
 /// BEP 44 values are at most 1000 bytes.
@@ -392,7 +394,16 @@ impl Node {
                     let p = place(&key, day(now), &node.ident.id);
                     let put =
                         nostr::put(&node.nostr_relays(), node.cfg.effective_socks(), &p, &value, now / 1000).await;
-                    debug!("rendezvous: published to {} of {} Nostr relays", put.ok, put.tried);
+                    if put.failed.is_empty() {
+                        debug!("rendezvous: published to {} of {} Nostr relays", put.ok, put.tried);
+                    } else {
+                        info!(
+                            "rendezvous: published to {} of {} Nostr relays ({})",
+                            put.ok,
+                            put.tried,
+                            put.failed.join("; ")
+                        );
+                    }
                     Some(put)
                 };
                 let (in_dht, on_nostr) = tokio::join!(in_dht, on_nostr);
@@ -403,7 +414,9 @@ impl Node {
                 let mut stored = false;
                 if let Some(put) = on_nostr {
                     stored |= put.ok > 0;
-                    soon |= put.ok == 0;
+                    // A node that finds us reads the relays it reaches: the more ours are on, the
+                    // likelier the two overlap (one behind a proxy may reach only some).
+                    soon |= put.ok < put.tried.min(MIN_RELAYS);
                     st.rendezvous.nostr_put = Some((Instant::now(), put));
                 }
                 if let Some((ok, visible)) = in_dht {
@@ -629,7 +642,16 @@ impl Node {
                     });
                 }
                 if let Some((_, p)) = nostr_put {
-                    how.push(format!("at {} of {} Nostr relays", p.ok, p.tried));
+                    how.push(if p.ok < p.tried && p.ok > 0 {
+                        format!(
+                            "at {} of {} Nostr relays - not at: {}",
+                            p.ok,
+                            p.tried,
+                            p.failed.join(", ")
+                        )
+                    } else {
+                        format!("at {} of {} Nostr relays", p.ok, p.tried)
+                    });
                 }
                 let at = [dht_at, nostr_put.map(|(t, _)| *t)].into_iter().flatten().max();
                 parts.push(format!(

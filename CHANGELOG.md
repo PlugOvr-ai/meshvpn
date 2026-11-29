@@ -8,6 +8,23 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.16] - 2026-11-29
+
+### Added
+- `meshvpn status` says when meshvpn runs in WSL2 with its default NAT networking: nothing from
+  outside reaches the node then (a port forward on the router ends at Windows). It names the fix
+  (`networkingMode=mirrored` in `.wslconfig`, `wsl --shutdown`, the Windows firewall), also in the
+  "cannot reach any node" warning.
+- `meshvpn status` names the Nostr relays that didn't take this node's entry, and why; the log
+  says so too.
+
+### Changed
+- An entry that fewer than 3 Nostr relays took is put again in 2 minutes, not in half an hour:
+  a node looking for it reads only the relays it reaches, so the two must overlap.
+
+### Fixed
+- The status note for a router without a public IPv4 address had a run of spaces in the middle.
+
 ## [0.34.15] - 2026-11-28
 
 ### Added

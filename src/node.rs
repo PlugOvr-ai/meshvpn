@@ -4218,7 +4218,25 @@ impl Node {
     /// Keeps the listen port (TCP, and the UDP port) open on the home router, so this node can
     /// be reached from the internet: an anchor for the others without a manual port forward.
     async fn portmap_loop(self: Arc<Self>) {
-        if !self.cfg.port_mapping || self.cfg.no_outbound || self.cfg.effective_socks().is_some() {
+        if self.cfg.no_outbound || self.cfg.effective_socks().is_some() {
+            return;
+        }
+        // WSL2's NAT: nothing from outside gets in (a port forward on the router ends at Windows),
+        // and asking the router can't work either. Said in status instead.
+        if self.cfg.listen.is_some() && crate::sys::wsl_nat() {
+            let note = format!(
+                "not possible: this runs in WSL2 with its NAT networking, so nothing from outside reaches this \
+                 node (a port forward on the router ends at Windows), only connections it makes itself. To make \
+                 it reachable: on Windows add networkingMode=mirrored under [wsl2] in %UserProfile%\\.wslconfig, \
+                 run wsl --shutdown, and allow port {} in the Windows firewall (a company laptop may ignore own \
+                 rules on networks marked Public)",
+                self.cfg.listen_port().unwrap_or(crate::config::DEFAULT_PORT)
+            );
+            info!("port mapping: {note}");
+            self.state.lock().unwrap().port_mapping_note = Some(note);
+            return;
+        }
+        if !self.cfg.port_mapping {
             return;
         }
         let tcp = self
@@ -4244,7 +4262,8 @@ impl Node {
                         None
                     } else {
                         Some(format!(
-                            "the router has no public IPv4 address itself ({}: DS-Lite or carrier-grade NAT),                              so ports opened on it can't be reached from the internet",
+                            "the router has no public IPv4 address itself ({}: DS-Lite or carrier-grade NAT), \
+                             so ports opened on it can't be reached from the internet",
                             m.external
                         ))
                     };
@@ -4940,7 +4959,13 @@ impl Node {
                     w.push(format!(
                         "cannot reach any node of the network. If they can reach this node but not the other way \
                          round (this node is on the internet, they are behind a firewall), run on one of them: \
-                         meshvpn connect {me}"
+                         meshvpn connect {me}{}",
+                        if crate::sys::wsl_nat() {
+                            " - but this node runs in WSL2's NAT networking, so nothing reaches it from outside: \
+                             see \"port mapping\" below"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 w.extend(self.exit_status(&st).1);
