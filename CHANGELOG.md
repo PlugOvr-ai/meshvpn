@@ -8,6 +8,15 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.17] - 2026-11-29
+
+### Added
+- Devices without meshvpn (NAS, printer, router, camera) reached through a node in their LAN:
+  `sudo meshvpn lan add nas 192.168.1.20` on that node, then `nas.mesh` works from every node.
+  Each device gets its own mesh address, so LANs with the same range don't clash, and only the
+  devices named are reachable, not the rest of the LAN. `meshvpn lan` lists them; `meshvpn
+  status` too. The node needs kernel mode; userspace nodes reach devices through the SOCKS proxy.
+
 ## [0.34.16] - 2026-11-29
 
 ### Added

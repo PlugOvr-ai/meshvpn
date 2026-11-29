@@ -1830,6 +1830,58 @@ def test_exit_node(lab):
 
 
 @test
+def test_lan_devices(lab):
+    """LAN devices: a device without meshvpn reached by name through a node in its LAN, and only that one."""
+    net = lab.network("net", internal=True)
+    lan = lab.network("lan", internal=True, subnet="192.168.77.0/24")
+    gw = lab.node("gw", [net, lan], sysctls=["net.ipv4.ip_forward=1"])
+    client = lab.node("client", [net])
+    box = lab.node("box", [net], caps=False)
+    nas = lab.node("nas", [lan], install=False)
+    printer = lab.node("printer", [lan], install=False)
+    for n in (nas, printer):
+        n.sh(f"mkdir -p /srv && echo hello-{n.name} > /srv/index.html && "
+             "(cd /srv && python3 -m http.server 8000 >/tmp/http.log 2>&1 &)")
+    nas_ip, printer_ip, gw_lan = nas.net_ip(lan), printer.net_ip(lan), gw.net_ip(lan)
+    gw.mv(f"init --name gw --endpoint {gw.c}:7870")
+    gw.up()
+    for n in (client, box):
+        n.mv(f"join {invite(gw)} --name {n.name}")
+        n.up()
+        wait(lambda n=n: gw.online(n.name), f"{n.name} online")
+    get = lambda n, url, proxy="": n.sh(f"curl -s -m5 {proxy} {url}", ok=False).stdout  # noqa: E731
+    # names and addresses that can't be devices
+    for args, why in ((f"lan add client {nas_ip}", "a node's name"), ("lan add web 8.8.8.8", "a public address"),
+                      (f"lan add self {gw_lan}", "the node itself")):
+        p = gw.mv(args, ok=False)
+        check(p.returncode != 0, f"{why} should be refused: {p.stdout}{p.stderr}")
+    p = box.mv(f"lan add nas {nas_ip}", ok=False)
+    check(p.returncode != 0 and "kernel mode" in p.stdout + p.stderr, f"userspace gateway refused: {p.stdout}{p.stderr}")
+    out = gw.mv(f"lan add nas {nas_ip}")
+    check("nas.mesh" in out, f"lan add should name nas.mesh: {out}")
+    wait(lambda: any(d["name"] == "nas" and d["via"] == "gw" for d in client.mvj("lan")["devices"]),
+         "client sees the device", 30)
+    wait(lambda: "hello-nas" in get(client, "http://nas.mesh:8000/"), "the device by name from a kernel-mode node", 30)
+    check(gw_lan in nas.sh("cat /tmp/http.log"), "the device should see the gateway's LAN address")
+    check("hello-printer" not in get(client, f"http://{printer_ip}:8000/"), "the rest of the LAN must stay closed")
+    check("hello-nas" not in get(client, f"http://{nas_ip}:8000/"), "the device's LAN address must stay closed")
+    wait(lambda: "hello-nas" in get(box, "http://nas.mesh:8000/", "-x socks5h://127.0.0.1:1055"),
+         "the device through the SOCKS proxy of a userspace node", 30)
+    check("hello-nas" in get(gw, "http://nas.mesh:8000/"), "the gateway itself reaches the device by its mesh name")
+    check("nas.mesh" in client.mv("status"), "status lists the device")
+    # a restart: rules gone while it's down, back after
+    gw.stop()
+    check("meshvpn-lan" not in gw.sh("iptables-save"), "stopping meshvpn should take the rules away")
+    gw.up()
+    wait(lambda: "hello-nas" in get(client, "http://nas.mesh:8000/"), "the device again after a restart", 60)
+    # removed
+    gw.mv("lan rm nas")
+    check("meshvpn-lan" not in gw.sh("iptables-save"), "lan rm should take the rules away")
+    wait(lambda: not client.mvj("lan")["devices"], "client forgets the device", 30)
+    check("hello-nas" not in get(client, "http://nas.mesh:8000/"), "the device is no longer reached")
+
+
+@test
 def test_exit_routed(lab):
     """An exit client whose links and incoming connections use its default route: they stay off the exit."""
     wan1 = lab.network("wan1", internal=True, subnet="10.231.1.0/24")

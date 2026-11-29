@@ -1179,6 +1179,7 @@ mod tests {
             split: false,
             details: 0,
             ip_index: 0,
+            lan_devices: vec![],
         }
     }
 

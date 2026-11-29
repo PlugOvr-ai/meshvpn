@@ -65,7 +65,7 @@ pub(crate) fn is_public(ip: Ipv4Addr) -> bool {
         || a >= 240)
 }
 
-fn run(args: &[&str]) -> Result<()> {
+pub(super) fn run(args: &[&str]) -> Result<()> {
     let out = Command::new(args[0])
         .args(&args[1..])
         .output()
@@ -81,10 +81,34 @@ fn iptables(table: &str, chain: &str, spec: &[&str], add: bool, insert: bool) ->
     xtables("iptables", table, chain, spec, add, insert)
 }
 
+/// An `iptables` rule as `iptables`, marked with `comment` instead of the exit's.
+pub(super) fn iptables_marked(
+    table: &str,
+    chain: &str,
+    spec: &[&str],
+    add: bool,
+    insert: bool,
+    comment: &str,
+) -> Result<()> {
+    xtables_marked("iptables", table, chain, spec, add, insert, comment)
+}
+
 /// The same with `bin` (`iptables` or `ip6tables`).
 fn xtables(bin: &str, table: &str, chain: &str, spec: &[&str], add: bool, insert: bool) -> Result<()> {
+    xtables_marked(bin, table, chain, spec, add, insert, COMMENT)
+}
+
+fn xtables_marked(
+    bin: &str,
+    table: &str,
+    chain: &str,
+    spec: &[&str],
+    add: bool,
+    insert: bool,
+    comment: &str,
+) -> Result<()> {
     let exists = |args: &[&str]| run(&[&[bin, "-w", "-t", table, "-C", chain], args].concat()).is_ok();
-    let spec = [spec, &["-m", "comment", "--comment", COMMENT]].concat();
+    let spec = [spec, &["-m", "comment", "--comment", comment]].concat();
     if add {
         if !exists(&spec) {
             run(&[
@@ -108,7 +132,7 @@ fn have_ip6tables() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn need_iptables() -> Result<()> {
+pub(super) fn need_iptables() -> Result<()> {
     if Command::new("iptables").arg("--version").output().is_err() {
         bail!("exit nodes need iptables (e.g. apt install iptables)");
     }
@@ -191,8 +215,16 @@ fn serve_exit(iface: &str, on: bool) -> Result<()> {
             false,
         )?;
     }
+    if on {
+        enable_forwarding()?;
+    }
+    Ok(())
+}
+
+/// IP forwarding on (an exit, a gateway to LAN devices).
+pub(super) fn enable_forwarding() -> Result<()> {
     let fwd = "/proc/sys/net/ipv4/ip_forward";
-    if on && std::fs::read_to_string(fwd).unwrap_or_default().trim() != "1" {
+    if std::fs::read_to_string(fwd).unwrap_or_default().trim() != "1" {
         std::fs::write(fwd, "1").map_err(|e| {
             anyhow!(
                 "enabling IP forwarding: {e}{}",
@@ -311,7 +343,7 @@ pub(crate) fn clear_exit_routes(iface: &str) {
 }
 
 impl Node {
-    fn kernel_mode(&self) -> bool {
+    pub(super) fn kernel_mode(&self) -> bool {
         matches!(self.io, PacketIo::Tun(_))
     }
 
@@ -348,6 +380,10 @@ impl Node {
         if st.ip_of.get(src) == Some(&from) {
             return true;
         }
+        // A device behind the sender (`meshvpn lan add` there) answering.
+        if Self::lan_gateway(&st, from) == Some(*src) {
+            return true;
+        }
         st.exit_via == Some(*src) && is_public(from)
     }
 
@@ -363,7 +399,15 @@ impl Node {
         if dst == self.my_ip {
             return self.ext_allows(pkt);
         }
-        is_public(dst) && self.state.lock().unwrap().exit_offer
+        let (exit, device) = {
+            let st = self.state.lock().unwrap();
+            (st.exit_offer, Self::lan_is_mine(&st, dst))
+        };
+        // One of our LAN devices: the kernel translates it to its LAN address.
+        if device {
+            return self.kernel_mode() && self.ext_allows(pkt);
+        }
+        is_public(dst) && exit
     }
 
     /// Applies the saved exit settings when meshvpn starts.

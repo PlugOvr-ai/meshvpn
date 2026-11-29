@@ -94,6 +94,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ExitCmd,
     },
+    /// Devices without meshvpn (NAS, printer, router, camera) reached through a node in their
+    /// LAN, each with its own mesh address and name (NAME.mesh). Without a subcommand: the list.
+    Lan {
+        #[command(subcommand)]
+        cmd: Option<LanCmd>,
+    },
     /// GPUs across the network: list them, reserve them for a job, release them.
     Gpu {
         #[command(subcommand)]
@@ -466,6 +472,18 @@ enum ExitCmd {
     Use { node: String },
     /// Send internet traffic out directly again.
     Off,
+}
+
+#[derive(Subcommand)]
+enum LanCmd {
+    /// The devices of the network and the nodes they are reached through.
+    List,
+    /// Reach the device at ADDRESS in this node's LAN from the whole network as NAME.mesh
+    /// (kernel mode). Only that device, not the rest of the LAN. Again with another ADDRESS:
+    /// changes it.
+    Add { name: String, address: std::net::Ipv4Addr },
+    /// No longer reach device NAME through this node.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -982,6 +1000,46 @@ fn exit_cmd(dir: &Path, cmd: ExitCmd, json: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn lan_cmd(dir: &Path, cmd: LanCmd, json: bool) -> Result<i32> {
+    let req = match cmd {
+        LanCmd::List => {
+            let st = agent::status(dir)?;
+            if json {
+                println!("{}", serde_json::json!({ "devices": st.lan_devices }));
+                return Ok(0);
+            }
+            if st.lan_devices.is_empty() {
+                println!(
+                    "No devices yet. On a node in the device's LAN: sudo meshvpn lan add <name> <address>\n\
+                     (e.g. sudo meshvpn lan add nas 192.168.1.20 - then nas.mesh works from every node)"
+                );
+                return Ok(0);
+            }
+            let suffix = crate::networks::suffix(dir);
+            println!("{:<24} {:<16} {:<16} VIA", "NAME", "MESH IP", "LAN ADDRESS");
+            for d in &st.lan_devices {
+                println!(
+                    "{:<24} {:<16} {:<16} {}{}",
+                    format!("{}.{suffix}", d.name),
+                    d.ip,
+                    d.lan,
+                    if d.mine { "this node".to_string() } else { d.via.clone() },
+                    if d.online { "" } else { " (offline)" }
+                );
+            }
+            return Ok(0);
+        }
+        LanCmd::Add { name, address } => control::Request::LanAdd { name, lan: address },
+        LanCmd::Rm { name } => control::Request::LanRemove { name },
+    };
+    require_owner()?;
+    let rt = tokio::runtime::Runtime::new()?;
+    if let control::Response::Message { text } = rt.block_on(control::request(dir, &req))? {
+        say(json, &text);
+    }
+    Ok(0)
+}
+
 fn say(json: bool, text: &str) {
     if json {
         println!("{}", serde_json::json!({ "ok": true, "message": text }));
@@ -1129,6 +1187,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         }
         Cmd::Gpu { cmd } => return gpu_cmd(&dir, cmd, json),
         Cmd::Exit { cmd } => return exit_cmd(&dir, cmd, json),
+        Cmd::Lan { cmd } => return lan_cmd(&dir, cmd.unwrap_or(LanCmd::List), json),
         Cmd::Volume { cmd } => return volume_cmd(&dir, cmd, json),
         Cmd::Admin { cmd } => {
             let req = match cmd {
@@ -1805,6 +1864,22 @@ fn real_main(cli: Cli) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 print_status(&st, all);
+                if !st.lan_devices.is_empty() {
+                    let suffix = networks::suffix(&dir);
+                    let list: Vec<String> = st
+                        .lan_devices
+                        .iter()
+                        .map(|d| {
+                            format!(
+                                "{}.{suffix} (via {}{})",
+                                d.name,
+                                if d.mine { "this node" } else { d.via.as_str() },
+                                if d.online { "" } else { ", offline" }
+                            )
+                        })
+                        .collect();
+                    println!("\nLAN devices: {} (meshvpn lan)", list.join(", "));
+                }
                 let others: Vec<String> = networks::all(&base)
                     .iter()
                     .filter(|(_, d)| *d != dir)

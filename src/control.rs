@@ -75,6 +75,15 @@ pub enum Request {
     ExitUse {
         node: Option<String>,
     },
+    /// `meshvpn lan add NAME ADDRESS`.
+    LanAdd {
+        name: String,
+        lan: std::net::Ipv4Addr,
+    },
+    /// `meshvpn lan rm NAME`.
+    LanRemove {
+        name: String,
+    },
     /// `meshvpn ssh default-user`: None clears it.
     LoginUser {
         user: Option<String>,
@@ -647,6 +656,18 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin + Send>(node: Arc<Node>, strea
             },
         },
         Ok(Request::ExitOffer { on }) => match node.set_exit_offer(on) {
+            Ok(text) => Response::Message { text },
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        Ok(Request::LanAdd { name, lan }) => match node.lan_add(&name, lan) {
+            Ok(text) => Response::Message { text },
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        Ok(Request::LanRemove { name }) => match node.lan_remove(&name) {
             Ok(text) => Response::Message { text },
             Err(e) => Response::Error {
                 message: format!("{e:#}"),

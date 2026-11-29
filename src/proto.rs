@@ -275,7 +275,24 @@ pub struct NodeInfo {
     /// away from an address another node has too.
     #[serde(default, skip_serializing_if = "is_zero8")]
     pub ip_index: u8,
+    /// Devices in this node's LAN that the mesh reaches through it (`meshvpn lan add`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_devices: Vec<LanDevice>,
 }
+
+/// A device without meshvpn in a node's LAN: its own mesh address and name, translated to its
+/// LAN address by that node.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LanDevice {
+    pub name: String,
+    /// Its address in the mesh.
+    pub ip: std::net::Ipv4Addr,
+    /// Its address in the LAN.
+    pub lan: std::net::Ipv4Addr,
+}
+
+/// Devices a node may name at most.
+pub const MAX_LAN_DEVICES: usize = 64;
 
 impl NodeInfo {
     /// The node's IPv4 mesh address (the one it claims; see `assign_ips` for who gets it).
@@ -633,6 +650,15 @@ impl SignedInfo {
         {
             bail!("invalid endpoint");
         }
+        if info.lan_devices.len() > MAX_LAN_DEVICES
+            || info.lan_devices.iter().any(|d| {
+                d.name != crate::config::sanitize_name(&d.name)
+                    || !crate::node::is_overlay(std::net::IpAddr::V4(d.ip))
+                    || !d.lan.is_private()
+            })
+        {
+            bail!("invalid LAN devices");
+        }
         if !info.tags.iter().all(|t| valid_tag(t)) || info.tags.len() > 32 {
             bail!("invalid tags");
         }
@@ -845,6 +871,7 @@ mod tests {
             split: false,
             details: 0,
             ip_index: 0,
+            lan_devices: vec![],
         }
     }
 

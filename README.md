@@ -267,6 +267,28 @@ sudo meshvpn exit off            # back to direct
   cleaning up (it crashed) there is none until it is back, so nothing leaks out directly. Stopping meshvpn
   (`systemctl stop`, uninstall) takes the routes away: traffic goes direct again. The setting survives restarts.
 
+## Devices without meshvpn (NAS, printer, router)
+
+A device that can't run meshvpn - a NAS, a printer, the home router, a camera, Home Assistant on its
+own box - is reached through a node in the same LAN. The device gets its own mesh address and name:
+
+```sh
+sudo meshvpn lan add nas 192.168.1.20     # on a node in the NAS's LAN (kernel mode)
+curl http://nas.mesh:5000/                # from any node of the network
+meshvpn lan                               # the devices, and the nodes they are reached through
+sudo meshvpn lan rm nas
+```
+
+* Only the devices named are reachable, not the rest of that LAN.
+* The device has an address from the mesh's own range, so it doesn't matter that many LANs use the
+  same range (192.168.1.0/24 at home and in the hotel): `nas.mesh` always means this NAS.
+* The device sees connections coming from the node's LAN address, as from any other machine in the LAN.
+* Every node of the network reaches the device (there are no per-device permissions); a node of a
+  managed network only adds devices of its own LAN, with root on that node.
+* The node needs kernel mode and `iptables`. Nodes in userspace mode reach devices through the SOCKS proxy.
+* While that node is offline, the device can't be reached (`meshvpn lan` says so). The setting survives
+  restarts; if the device's mesh address turns out to be another node's, it gets a new one by itself.
+
 ## Several networks on one machine
 
 A notebook can be in two independent networks at once, e.g. your lab's and a customer's. Join the
@@ -653,6 +675,7 @@ sudo meshvpn volume delete imagenet                   # every node unmounts it a
 | `sudo meshvpn ssh` | Choose who may log in here over SSH without a password |
 | `sudo meshvpn rename <name>` | Give this node a new name. It becomes `<name>.mesh` on every node within seconds; its IP, SSH permissions and links stay. Names already taken are refused |
 | `sudo meshvpn exit offer` / `exit use <node>` / `exit off` | Internet through another node (exit nodes) |
+| `sudo meshvpn lan add <name> <address>` / `lan rm <name>` / `meshvpn lan` | [Devices without meshvpn](#devices-without-meshvpn-nas-printer-router) in this node's LAN, reached from the whole network as `<name>.mesh` |
 | `meshvpn networks` / `sudo meshvpn networks leave <name>` | The networks this machine is in ([several networks](#several-networks-on-one-machine)); `--net <name>` picks one for any command |
 | `sudo meshvpn leave` | Leave the network (or the one of `--net`): the other nodes forget this one, meshvpn stops for it and its configuration and keys are removed. If it was the machine's first network, the next one becomes the first (its names are then `<node>.mesh`). The only admin of a managed network makes another node admin first (`sudo meshvpn admin add <node>`); an admin that leaves hands the role to the others. `meshvpn status` lists the admins. |
 | `sudo meshvpn connect host[:port]` | Connect the network to a node it can reach but that can't reach it (alias: `add-peer`) |

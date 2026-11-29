@@ -394,6 +394,9 @@ pub struct Config {
     /// SSH keys that may log in, whichever node they come from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_allow_keys: Vec<SshAllowKey>,
+    /// Devices in this node's LAN the mesh reaches through it (`meshvpn lan add`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_devices: Vec<crate::proto::LanDevice>,
 }
 
 impl Config {
@@ -437,6 +440,7 @@ impl Config {
             ssh_default_user: None,
             exit_offer: false,
             exit_node: None,
+            lan_devices: vec![],
             socks_proxy: None,
             no_outbound: false,
             ssh_tunnel: None,

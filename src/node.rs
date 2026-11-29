@@ -27,6 +27,8 @@ pub(crate) use exit::clear_exit_routes;
 mod ext;
 mod gpu;
 mod join;
+mod lan;
+pub use lan::LanStatus;
 mod nostr;
 mod punch;
 mod rendezvous;
@@ -403,6 +405,12 @@ struct State {
     exit_offer: bool,
     /// Our internet traffic goes through this node.
     exit_via: Option<NodeId>,
+    /// Devices in our LAN the mesh reaches through us (`meshvpn lan add`).
+    lan_mine: Vec<crate::proto::LanDevice>,
+    /// Other nodes' devices: mesh address -> (the node they are behind, name).
+    lan_map: HashMap<Ipv4Addr, (NodeId, String)>,
+    /// One of our devices' addresses is wanted elsewhere: it moves (`lan_device_check`).
+    lan_moving: bool,
     /// Mesh addresses claimed by more than one node (see rebuild).
     ip_conflicts: Vec<(Ipv4Addr, Vec<NodeId>)>,
     /// The address each node has here (the reverse of `ip_map`).
@@ -450,7 +458,7 @@ struct State {
     /// Probes heard per sender: its newest timestamp and recent nonces (replays aren't answered).
     udp_probes_seen: HashMap<NodeId, (u64, VecDeque<u64>)>,
     /// Addresses nodes answered our probes from lately (authenticated): proof that an address
-    /// is theirs (`lan_check`).
+    /// is theirs (`lan_device_check`).
     udp_answered_from: HashMap<NodeId, Vec<(IpAddr, Instant)>>,
     my_udp: Vec<String>,
     my_udp6: Vec<String>,
@@ -653,6 +661,9 @@ pub struct Status {
     /// Internet traffic goes through this node.
     #[serde(default)]
     pub exit_via: Option<String>,
+    /// Devices without meshvpn reached through a node in their LAN (`meshvpn lan add`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_devices: Vec<LanStatus>,
     /// Managed network: the admins' names ("" for none: an open network, everybody may).
     #[serde(default)]
     pub admins: Vec<String>,
@@ -841,6 +852,7 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
         st.ssh_allow_keys = node.cfg.ssh_allow_keys.clone();
         st.login_user = node.cfg.ssh_default_user.clone();
         st.exit_offer = node.cfg.exit_offer;
+        st.lan_mine = node.cfg.lan_devices.clone();
         st.exit_via = node.cfg.exit_node.as_deref().and_then(|h| NodeId::from_hex(h).ok());
         st.trusted_admins = node.cfg.trusted_admins.clone();
         st.leases = saved.leases.clone();
@@ -1009,6 +1021,7 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
     tokio::spawn(node.clone().join_loop());
     tokio::spawn(crate::control::serve(node.clone(), crate::control::socket_path(&dir)));
     node.exit_start();
+    node.lan_start();
     node.ext_run();
 
     #[cfg(unix)]
@@ -1036,6 +1049,7 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_secs(3), crate::portmap::unmap(&m)).await;
     }
     node.exit_stop();
+    node.lan_stop();
     #[cfg(target_os = "linux")]
     node.volumes.shutdown();
     node.save_state();
@@ -1306,6 +1320,7 @@ impl Node {
             split: false,
             details: 0,
             ip_index: st.ip_index,
+            lan_devices: st.lan_mine.clone(),
         };
         let new_details = self.update_details(st, &info);
         let details_seq = st.my_details.as_ref().map_or(0, |(d, _)| d.seq);
@@ -3424,6 +3439,7 @@ impl Node {
         st.ip_conflicts = conflicts;
         st.ip_of = ip_map.iter().map(|(ip, id)| (*id, *ip)).collect();
         st.ip_map = ip_map;
+        self.lan_rebuild(st);
         let with_ipv6: Vec<NodeId> = st.records.values().filter(|r| r.info.ipv6).map(|r| r.info.id).collect();
         st.ip6_map = assign_ips6(with_ipv6.iter(), &self.net, self.my_ip6);
         self.sync_routes(st);
@@ -3667,7 +3683,12 @@ impl Node {
     /// The node that gets packets for `ip`: the node with that address, or our exit.
     fn node_for(&self, st: &State, ip: IpAddr) -> Option<NodeId> {
         match ip {
-            IpAddr::V4(v4) => st.ip_map.get(&v4).copied().or_else(|| self.exit_for(st, v4)),
+            IpAddr::V4(v4) => st
+                .ip_map
+                .get(&v4)
+                .copied()
+                .or_else(|| Self::lan_gateway(st, v4))
+                .or_else(|| self.exit_for(st, v4)),
             IpAddr::V6(v6) => st.ip6_map.get(&v6).copied(),
         }
     }
@@ -3733,7 +3754,10 @@ impl Node {
         }
         let mut matches: Vec<&Record> = st.records.values().filter(|r| r.info.name == h).collect();
         matches.sort_by_key(|r| self.name_rank(&st, r));
-        matches.first().map(|r| r.info.ip())
+        matches
+            .first()
+            .map(|r| r.info.ip())
+            .or_else(|| self.lan_names(&st).into_iter().find(|(n, _)| n == h).map(|(_, ip)| ip))
     }
 
     async fn tun_loop(self: Arc<Self>) {
@@ -4802,8 +4826,9 @@ impl Node {
         if !self.cfg.manage_hosts {
             return;
         }
-        let aliases = self.ext_host_names();
+        let mut aliases = self.ext_host_names();
         let mut st = self.state.lock().unwrap();
+        aliases.extend(self.lan_names(&st));
         let v6 = |id: &NodeId| self.my_ip6.map(|_| overlay_ip6(&self.net, id));
         let mut entries = vec![crate::hosts::Entry {
             name: st.my_name.clone(),
@@ -4977,6 +5002,7 @@ impl Node {
             },
             exit_offer: st.exit_offer,
             exit_via: self.exit_status(&st).0,
+            lan_devices: self.lan_status(&st),
             // Before the roster is here: the admins the invite named.
             admins: st
                 .roster
