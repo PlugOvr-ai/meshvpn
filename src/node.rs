@@ -42,7 +42,26 @@ pub mod why;
 enum PacketIo {
     Tun(Arc<tun::AsyncDevice>),
     Userspace(crate::userspace::StackTx),
+    /// An app (iOS's Packet Tunnel extension): it hands us the system's IP packets
+    /// (`packet_from_app`), we hand it the mesh's through this callback.
+    App(AppSink),
 }
+
+/// Where an app takes the IP packets for its system.
+pub type AppSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// meshvpn inside an app instead of as its own process (`crate::mobile`).
+pub struct Embedded {
+    pub sink: AppSink,
+    /// Ends `run_with`.
+    pub stop: Arc<Notify>,
+    /// Gets the node once it runs.
+    pub started: tokio::sync::oneshot::Sender<Arc<Node>>,
+}
+
+/// The address an app's system sends its DNS queries for mesh names to (answered by
+/// `answer_dns`, never sent on).
+pub const APP_DNS: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 
 const OVERLAY_PREFIX: u8 = 10;
 
@@ -58,6 +77,13 @@ const ONLINE_WINDOW: Duration = Duration::from_secs(95);
 const DETAILS_EVERY: Duration = Duration::from_secs(300);
 /// Links that are silent this long are dead (we ping every TICK).
 const LINK_TIMEOUT: Duration = Duration::from_secs(45);
+/// Links to and from a phone (`NodeInfo::quiet`): it pings this often, the other side not at
+/// all, and the link ends after this long without anything. Carriers keep a TCP connection
+/// through their NAT for minutes.
+const QUIET_PING_TICKS: u64 = 12;
+const QUIET_LINK_TIMEOUT: Duration = Duration::from_secs(300);
+/// Nodes a phone keeps a link to.
+const PHONE_ANCHORS: usize = 2;
 /// The most test data one measurement sends to each node, and for how long at most.
 pub const MAX_MEASURE_BYTES: u64 = 64 << 20;
 const MAX_MEASURE_TIME: Duration = Duration::from_secs(3);
@@ -513,6 +539,9 @@ struct State {
     port_mapping_note: Option<String>,
     /// Addresses of nodes found through the rendezvous (newer than their records).
     dht_hints: HashMap<NodeId, (Vec<String>, Instant)>,
+    /// Addresses of nodes new to the network (rendezvous `newcomers`): dialed like bootstrap
+    /// addresses, for as long as hints last.
+    newcomer_hints: HashMap<String, Instant>,
     /// IPv6 addresses of nodes for hole punching, found through the rendezvous.
     /// (addresses, when found, when the node made the entry in ms)
     punch_hints: HashMap<NodeId, (Vec<SocketAddr>, Instant, u64)>,
@@ -757,7 +786,13 @@ pub struct PeerStatus {
 
 // ---------------------------------------------------------------------------------------------
 
-pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
+pub async fn run(dir: PathBuf, cfg: Config) -> Result<()> {
+    run_with(dir, cfg, None).await
+}
+
+/// `run`, or inside an app (`embedded`): packets through the app, no TUN device, no programs
+/// started, no updates of its own.
+pub async fn run_with(dir: PathBuf, mut cfg: Config, embedded: Option<Embedded>) -> Result<()> {
     let ident = Identity::from_config(&cfg)?;
     let keys = cfg.all_keys()?;
     let saved_ip = SavedState::load(&dir);
@@ -769,7 +804,13 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
     let mut tun_dev = None;
     let mut my_ip6 = None;
     let mut userspace_reason = None;
-    if cfg.userspace == Userspace::Always {
+    let (app, app_stop, app_started) = match embedded {
+        Some(e) => (Some(e.sink), Some(e.stop), Some(e.started)),
+        None => (None, None, None),
+    };
+    if app.is_some() {
+        my_ip6 = Some(overlay_ip6(&cfg.network_id(), &ident.id));
+    } else if cfg.userspace == Userspace::Always {
         userspace_reason = Some("userspace = \"always\" in the config".to_string());
     } else {
         match create_tun(&mut cfg, my_ip, crate::networks::is_extra(&dir)) {
@@ -781,7 +822,7 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
             Err(msg) => return Err(tun_error(&cfg, &msg)),
         }
     }
-    let userspace = tun_dev.is_none();
+    let userspace = tun_dev.is_none() && app.is_none();
     // macOS answers on 127.0.0.1 only (Linux on all of 127.0.0.0/8): a further network's share
     // server gets its loopback address as an alias (as root; otherwise sharing stays off there).
     #[cfg(target_os = "macos")]
@@ -791,9 +832,10 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
             .output();
     }
     let inventory = tokio::task::spawn_blocking(move || crate::inventory::collect(userspace)).await?;
-    let (io, start_stack) = match tun_dev {
-        Some(t) => (PacketIo::Tun(Arc::new(t)), None),
-        None => {
+    let (io, start_stack) = match (tun_dev, app) {
+        (_, Some(sink)) => (PacketIo::App(sink), None),
+        (Some(t), None) => (PacketIo::Tun(Arc::new(t)), None),
+        (None, None) => {
             let (tx, start) = crate::userspace::start(my_ip, OVERLAY_PREFIX, cfg.mtu as usize);
             (PacketIo::Userspace(tx), Some(start))
         }
@@ -914,8 +956,10 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
             Err(e) => warn!("password-less SSH logins are configured but not active: {e:#}"),
         }
     }
-    for w in range_conflicts(&node.dir, &node.cfg.interface) {
-        warn!("{w}");
+    if !node.is_app() {
+        for w in range_conflicts(&node.dir, &node.cfg.interface) {
+            warn!("{w}");
+        }
     }
     if let Some(listen) = node.cfg.listen.clone() {
         let listener = TcpListener::bind(&listen)
@@ -964,6 +1008,7 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
                 ssh_client_config(&node.dir, true);
             }
         }
+        (PacketIo::App(_), _) => {}
         _ => {
             tokio::spawn(node.clone().tun_loop());
             ssh_client_config(&node.dir, false);
@@ -997,9 +1042,15 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
             }
         }
     });
-    tokio::spawn(node.clone().update_loop());
-    tokio::spawn(node.clone().inventory_loop());
-    tokio::spawn(crate::share::serve(node.clone()));
+    // An app is updated by its store.
+    if !node.is_app() {
+        tokio::spawn(node.clone().update_loop());
+    }
+    // An app shares no datasets and has no hardware worth listing.
+    if !node.is_app() {
+        tokio::spawn(node.clone().inventory_loop());
+        tokio::spawn(crate::share::serve(node.clone()));
+    }
     #[cfg(target_os = "linux")]
     tokio::spawn(crate::volume::Volumes::run(node.clone()));
     if node.udp.is_some() {
@@ -1024,22 +1075,27 @@ pub async fn run(dir: PathBuf, mut cfg: Config) -> Result<()> {
     node.lan_start();
     node.ext_run();
 
-    #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+    if let (Some(stop), Some(started)) = (app_stop, app_started) {
+        let _ = started.send(node.clone());
+        stop.notified().await;
+    } else {
+        #[cfg(unix)]
+        {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
         }
-    }
-    #[cfg(windows)]
-    {
-        let mut close = tokio::signal::windows::ctrl_close()?;
-        let mut shutdown = tokio::signal::windows::ctrl_shutdown()?;
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = close.recv() => {}
-            _ = shutdown.recv() => {}
+        #[cfg(windows)]
+        {
+            let mut close = tokio::signal::windows::ctrl_close()?;
+            let mut shutdown = tokio::signal::windows::ctrl_shutdown()?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = close.recv() => {}
+                _ = shutdown.recv() => {}
+            }
         }
     }
     info!("shutting down");
@@ -1321,6 +1377,8 @@ impl Node {
             details: 0,
             ip_index: st.ip_index,
             lan_devices: st.lan_mine.clone(),
+            quiet: self.is_app(),
+            quiet_links: true,
         };
         let new_details = self.update_details(st, &info);
         let details_seq = st.my_details.as_ref().map_or(0, |(d, _)| d.seq);
@@ -1432,7 +1490,7 @@ impl Node {
         for (id, l) in &st.links {
             if Self::splits(st, id) {
                 Self::send_gossip(l, core.clone());
-                if let Some(d) = &details {
+                if let Some(d) = details.as_ref().filter(|_| !Self::is_quiet(st, id)) {
                     Self::send_gossip(l, d.clone());
                 }
             } else {
@@ -1498,7 +1556,8 @@ impl Node {
         let mut old = vec![];
         let mut new = vec![];
         for id in st.links.keys() {
-            if *id == from || *id == info.id || info.neighbors.contains(id) {
+            // A phone fetches what's new itself, with its digest every few minutes.
+            if *id == from || *id == info.id || info.neighbors.contains(id) || Self::is_quiet(st, id) {
                 continue;
             }
             if Self::digests(st, id) {
@@ -1707,8 +1766,9 @@ impl Node {
                     want.extend(id.0);
                 }
             }
-            // Its details come apart: from where the record came, which has them (or soon).
-            if !want.is_empty() && Self::splits(&st, &from) {
+            // Its details come apart: from where the record came, which has them (or soon). A
+            // phone does without.
+            if !want.is_empty() && Self::splits(&st, &from) && !self.is_app() {
                 self.send_peer(&st, &from, frame(T_WANT_DETAILS, &want));
             }
             for (to, recs) in out {
@@ -1789,7 +1849,7 @@ impl Node {
         let Some(to) = st
             .links
             .keys()
-            .filter(|id| Self::digests(&st, id))
+            .filter(|id| Self::digests(&st, id) && (self.is_app() || !Self::is_quiet(&st, id)))
             .chain(udp.iter())
             .choose(&mut rand::thread_rng())
             .copied()
@@ -1882,6 +1942,14 @@ impl Node {
             }
         }
         self.digest_reply(from, entries.into_iter().map(|(id, seq, _)| (id, seq)).collect());
+        // A phone gets no digests otherwise: who is alive, in return for its own.
+        let st = self.state.lock().unwrap();
+        if !self.is_app() && Self::is_quiet(&st, &from) {
+            let f = self.digest_frame(&st, Self::splits(&st, &from));
+            if f.len() <= crate::link::MAX_PLAINTEXT {
+                self.send_peer(&st, &from, f);
+            }
+        }
     }
 
     fn digest_reply(&self, from: NodeId, theirs: HashMap<NodeId, u64>) {
@@ -1914,7 +1982,7 @@ impl Node {
             self.send_peer(&st, &from, frame(T_WANT, &want));
         }
         // Details that went missing on the way: the neighbor may have them.
-        if Self::splits(&st, &from) {
+        if Self::splits(&st, &from) && !self.is_app() {
             let want: Vec<u8> = st
                 .records
                 .values()
@@ -1990,8 +2058,9 @@ impl Node {
         for s in list {
             if let Some(id) = self.ingest_details(&mut st, s.clone()) {
                 let info = &st.records[&id].info;
+                // Not to phones: load, measurements and shared objects are no use there.
                 for to in self.gossip_targets(&st, info, from) {
-                    if Self::splits(&st, &to) {
+                    if Self::splits(&st, &to) && !Self::is_quiet(&st, &to) {
                         out.entry(to).or_default().push(s.clone());
                     }
                 }
@@ -2128,6 +2197,7 @@ impl Node {
         let builtin = match self.io {
             PacketIo::Userspace(_) => self.ssh_builtin_userspace(),
             PacketIo::Tun(_) => self.ssh_listening.load(Ordering::Relaxed),
+            PacketIo::App(_) => false,
         };
         let key = if builtin {
             Some(crate::sshserver::host_key_line(&self.ident))
@@ -3268,7 +3338,51 @@ impl Node {
 
     /// A network too big for a link to every node (`FULL_MESH_MAX`).
     fn on_demand(&self, st: &State) -> bool {
-        st.records.len() > on_demand_limits().max
+        self.is_app() || st.records.len() > on_demand_limits().max
+    }
+
+    /// A phone (`NodeInfo::quiet`).
+    fn is_quiet(st: &State, id: &NodeId) -> bool {
+        st.records.get(id).is_some_and(|r| r.info.quiet)
+    }
+
+    /// A link that pings rarely: from a phone to an anchor that understands it, or to a phone.
+    fn quiet_link(&self, st: &State, id: &NodeId) -> bool {
+        Self::is_quiet(st, id) || (self.is_app() && st.records.get(id).is_some_and(|r| r.info.quiet_links))
+    }
+
+    /// Traffic to or from `id` lately (`talk_to`).
+    fn talking_to(st: &State, id: &NodeId) -> bool {
+        st.talking
+            .get(id)
+            .is_some_and(|t| t.elapsed() < on_demand_limits().idle)
+    }
+
+    /// A phone's anchors: online nodes others can dial, ones it has a link to already first.
+    fn anchors(&self, st: &State) -> HashSet<NodeId> {
+        let me = self.ident.id;
+        let mut c: Vec<&Record> = st
+            .records
+            .values()
+            .filter(|r| {
+                let id = &r.info.id;
+                *id != me
+                    && !r.info.quiet
+                    && !st.banned.contains_key(id)
+                    && Self::client_of(st, id).is_none()
+                    && self.is_online(st, id)
+            })
+            .collect();
+        c.sort_by_key(|r| {
+            (
+                !r.info.quiet_links,
+                r.info.endpoints.is_empty(),
+                !st.links.contains_key(&r.info.id),
+                std::cmp::Reverse(r.info.links),
+                pair_hash(&me, &r.info.id),
+            )
+        });
+        c.into_iter().take(PHONE_ANCHORS).map(|r| r.info.id).collect()
     }
 
     /// The links a big network keeps whether or not traffic flows: to the `RING_LINKS` nearest
@@ -3277,11 +3391,19 @@ impl Node {
     /// the ones whose pair hash with us is lowest (stable while nodes come and go). Clients
     /// relay nothing and are nobody's structural link; they pick theirs like everyone else.
     fn structural(&self, st: &State) -> HashSet<NodeId> {
+        if self.is_app() {
+            return self.anchors(st);
+        }
         let me = self.ident.id;
         let mut ring: Vec<NodeId> = st
             .records
             .keys()
-            .filter(|id| **id != me && !st.banned.contains_key(*id) && Self::client_of(st, id).is_none())
+            .filter(|id| {
+                **id != me
+                    && !st.banned.contains_key(*id)
+                    && Self::client_of(st, id).is_none()
+                    && !Self::is_quiet(st, id)
+            })
             .filter(|id| self.is_online(st, id))
             .copied()
             .collect();
@@ -3311,6 +3433,10 @@ impl Node {
     /// Whether we want a link (or UDP path) to `id`: always in a small network; in a big one if
     /// it is structural or we talked to it lately.
     fn wanted(&self, st: &State, id: &NodeId) -> bool {
+        // A phone: the link it keeps to us, or while traffic flows.
+        if Self::is_quiet(st, id) && !self.is_app() {
+            return st.links.contains_key(id) || Self::talking_to(st, id);
+        }
         !self.on_demand(st)
             || st.structural.contains(id)
             || st
@@ -3677,6 +3803,7 @@ impl Node {
             PacketIo::Userspace(tx) => {
                 crate::userspace::offer(tx, pkt);
             }
+            PacketIo::App(sink) => sink(&pkt),
         }
     }
 
@@ -3758,6 +3885,63 @@ impl Node {
             .first()
             .map(|r| r.info.ip())
             .or_else(|| self.lan_names(&st).into_iter().find(|(n, _)| n == h).map(|(_, ip)| ip))
+    }
+
+    /// The tunnel an app sets up for its system (`crate::mobile::tunnel_settings`): the mesh's
+    /// ranges into the tunnel, mesh names to `APP_DNS`.
+    pub(crate) fn app_settings(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ipv4": self.my_ip,
+            "ipv4_prefix": OVERLAY_PREFIX,
+            "ipv6": self.my_ip6,
+            "ipv6_prefix": 64,
+            "mtu": self.cfg.mtu,
+            "dns": APP_DNS,
+            "dns_domain": crate::networks::suffix(&self.dir),
+        })
+    }
+
+    /// Runs inside an app (`crate::mobile`).
+    pub(crate) fn is_app(&self) -> bool {
+        matches!(self.io, PacketIo::App(_))
+    }
+
+    /// An IP packet from the app's system: into the mesh, or a DNS query for a mesh name
+    /// answered here.
+    pub fn packet_from_app(&self, pkt: &[u8]) {
+        match pkt.first().map(|b| b >> 4) {
+            Some(4) if pkt.len() >= 20 => {
+                let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                if dst == APP_DNS {
+                    if let (Some(answer), PacketIo::App(sink)) = (self.answer_dns(pkt), &self.io) {
+                        sink(&answer);
+                    }
+                    return;
+                }
+                self.send_packet(dst, pkt);
+            }
+            Some(6) if pkt.len() >= 40 => {
+                let dst: [u8; 16] = pkt[24..40].try_into().unwrap();
+                self.send_packet6(Ipv6Addr::from(dst), pkt);
+            }
+            _ => {}
+        }
+    }
+
+    /// The answer to a DNS query (IPv4/UDP to `APP_DNS`:53) for a mesh name, as an IP packet.
+    fn answer_dns(&self, pkt: &[u8]) -> Option<Vec<u8>> {
+        let ihl = usize::from(pkt[0] & 0x0f) * 4;
+        if pkt[9] != 17 || pkt.len() < ihl + 8 {
+            return None;
+        }
+        let udp = &pkt[ihl..];
+        if u16::from_be_bytes([udp[2], udp[3]]) != 53 {
+            return None;
+        }
+        let reply = crate::mobile::dns_reply(&udp[8..], |name| self.resolve(name))?;
+        let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+        let sport = u16::from_be_bytes([udp[0], udp[1]]);
+        Some(crate::mobile::udp_packet(APP_DNS, 53, src, sport, &reply))
     }
 
     async fn tun_loop(self: Arc<Self>) {
@@ -4098,8 +4282,13 @@ impl Node {
             }
         });
         let reason = loop {
+            let limit = if self.quiet_link(&self.state.lock().unwrap(), &peer) {
+                QUIET_LINK_TIMEOUT
+            } else {
+                LINK_TIMEOUT
+            };
             let msg = tokio::select! {
-                r = timeout(LINK_TIMEOUT, reader.recv()) => match r {
+                r = timeout(limit, reader.recv()) => match r {
                     Err(_) => break "timeout".to_string(),
                     Ok(Err(e)) => break e.to_string(),
                     Ok(Ok(m)) => m,
@@ -4367,7 +4556,15 @@ impl Node {
         if st.addr_backoff.len() > MAX_ADDR_BACKOFF {
             st.addr_backoff.retain(|_, b| b.next > now);
         }
-        let boots: Vec<String> = self.cfg.bootstrap.iter().chain(&st.extra_bootstrap).cloned().collect();
+        st.newcomer_hints.retain(|_, at| at.elapsed() < rendezvous::HINT_TTL);
+        let boots: Vec<String> = self
+            .cfg
+            .bootstrap
+            .iter()
+            .chain(&st.extra_bootstrap)
+            .chain(st.newcomer_hints.keys().filter(|a| dialable(a)))
+            .cloned()
+            .collect();
         let known: HashSet<&String> = st.records.values().flat_map(|r| &r.info.endpoints).collect();
         for addr in boots {
             let key = format!("boot:{addr}");
@@ -4491,7 +4688,12 @@ impl Node {
             let dials = {
                 let mut st = self.state.lock().unwrap();
                 let ping = frame(T_PING, &(self.started.elapsed().as_micros() as u64).to_be_bytes());
-                self.broadcast(&st, &ping, None);
+                // Quiet links: only the phone pings, rarely.
+                for (id, l) in &st.links {
+                    if !self.quiet_link(&st, id) || (self.is_app() && ticks.is_multiple_of(QUIET_PING_TICKS)) {
+                        let _ = l.tx.try_send(ping.clone());
+                    }
+                }
                 if last_announce.elapsed() >= self.heartbeat(&st)
                     || keys.is_some_and(|k| k != st.my_ssh_keys)
                     || self.endpoints(&st) != st.my_endpoints
@@ -4560,7 +4762,9 @@ impl Node {
                 tokio::spawn(self.clone().dial(key, addrs, boot));
             }
             const _: () = assert!(DIGEST_EVERY.as_secs() == TICK.as_secs());
-            self.send_digest();
+            if !self.is_app() || ticks.is_multiple_of(QUIET_PING_TICKS) {
+                self.send_digest();
+            }
             if ticks.is_multiple_of(6) {
                 self.ssh_check();
             }

@@ -1,0 +1,22 @@
+[package]
+name = "meshvpn-mobile"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "meshvpn as a static library for apps (iOS Packet Tunnel extension), with a C interface"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "meshvpn-mobile-demo"
+path = "src/demo.rs"
+
+[dependencies]
+meshvpn = { path = ".." }
+serde_json = "1"
+
+# No LTO: it leaves LLVM bitcode of Rust's LLVM in the archive, which Xcode's older LLVM can't read.
+[profile.release]
+lto = false

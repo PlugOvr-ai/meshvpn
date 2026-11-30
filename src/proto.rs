@@ -278,6 +278,14 @@ pub struct NodeInfo {
     /// Devices in this node's LAN that the mesh reaches through it (`meshvpn lan add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lan_devices: Vec<LanDevice>,
+    /// A phone (battery): the others leave it alone unless traffic flows - no links, probes or
+    /// pings of their own; it keeps a link to an anchor or two and pings them rarely.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
+    /// Understands quiet links (pings every `QUIET_PING`, a link ends after `QUIET_LINK_TIMEOUT`):
+    /// a phone takes only such nodes as anchors.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_links: bool,
 }
 
 /// A device without meshvpn in a node's LAN: its own mesh address and name, translated to its
@@ -872,6 +880,8 @@ mod tests {
             details: 0,
             ip_index: 0,
             lan_devices: vec![],
+            quiet: false,
+            quiet_links: false,
         }
     }
 

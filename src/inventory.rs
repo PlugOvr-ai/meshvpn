@@ -138,6 +138,12 @@ fn platform() -> (String, String, u64, u64) {
     (os, cpu_model, total, avail.min(total))
 }
 
+/// iOS: an app may not run programs; the OS name is enough.
+#[cfg(target_os = "ios")]
+fn platform() -> (String, String, u64, u64) {
+    ("iOS".into(), String::new(), 0, 0)
+}
+
 #[cfg(windows)]
 fn platform() -> (String, String, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

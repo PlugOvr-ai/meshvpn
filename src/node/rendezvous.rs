@@ -52,6 +52,14 @@ pub(super) const HINT_TTL: Duration = Duration::from_secs(2 * 3600);
 /// BEP 44 values are at most 1000 bytes.
 const MAX_VALUE: usize = 1000;
 const MAX_ENDPOINTS: usize = 6;
+/// A node that joined but knows no other node yet (its invite named only addresses it can't
+/// reach - behind the company firewall, say) puts its entry into one of a few shared places of
+/// the network as well: members look there and connect to a node they don't know yet. So a
+/// node outside joins also when only the members can connect out, not it to them.
+const NEWCOMER_SLOTS: u8 = 4;
+/// How often the newcomer puts its entry, and how often members look.
+const NEWCOMER_PUT_EVERY: Duration = Duration::from_secs(10 * 60);
+const NEWCOMER_LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 struct Entry {
@@ -101,6 +109,19 @@ fn place(net_key: &[u8; 32], day: u64, id: &NodeId) -> nostr::Place {
     nostr::Place {
         seed: key_seed(net_key, day),
         salt: salt(net_key, day, id),
+    }
+}
+
+/// A newcomers' place of the network for a day (see `NEWCOMER_SLOTS`).
+fn newcomer_place(net_key: &[u8; 32], day: u64, slot: u8) -> nostr::Place {
+    nostr::Place {
+        seed: key_seed(net_key, day),
+        salt: derive(
+            "meshvpn rendezvous v1 newcomer",
+            &[net_key, &day.to_be_bytes(), &[slot]],
+        )[..20]
+            .try_into()
+            .unwrap(),
     }
 }
 
@@ -231,6 +252,11 @@ pub(super) struct RendezvousState {
     nostr_error: Option<String>,
     /// The newest entry found per node (its time): an older one found later doesn't win.
     found_at: HashMap<NodeId, u64>,
+    /// Our entry put into the newcomers' place (when, at how many relays).
+    newcomer_put: Option<(Instant, usize)>,
+    newcomer_putting: bool,
+    /// Members: when they last looked for newcomers.
+    newcomers_looked: Option<Instant>,
 }
 
 impl Node {
@@ -301,6 +327,7 @@ impl Node {
 
     async fn rendezvous_round(self: &Arc<Self>) {
         let now = now_ms();
+        self.newcomers(now);
         let (publish, lookups) = {
             let mut st = self.state.lock().unwrap();
             let Some(key) = Self::current_key(&st) else { return };
@@ -313,7 +340,10 @@ impl Node {
             let v6 = self.punch_candidates();
             let mut all = endpoints.clone();
             all.extend(v6.iter().cloned());
-            let publish = !all.is_empty()
+            // A phone can't be dialed (its carrier's NAT), and finds the others through its anchors:
+            // it publishes nothing, and looks nodes up only while it has no link at all.
+            let publish = !self.is_app()
+                && !all.is_empty()
                 && !st.rendezvous.publishing
                 && st
                     .rendezvous
@@ -328,6 +358,7 @@ impl Node {
             let mut due: Vec<(NodeId, u64)> = st
                 .records
                 .values()
+                .filter(|_| !self.is_app() || alone)
                 .filter(|r| r.info.id != self.ident.id && !self.is_online(&st, &r.info.id))
                 .filter(|r| !st.banned.contains_key(&r.info.id))
                 .filter_map(|r| {
@@ -497,6 +528,110 @@ impl Node {
         }
     }
 
+    /// Newcomers (see `NEWCOMER_SLOTS`): one that knows no other node puts its entry into the
+    /// newcomers' place; the others look there now and then and connect to a node they don't
+    /// know. Nostr only (on by default; the DHT is off by default).
+    fn newcomers(self: &Arc<Self>, now: u64) {
+        if self.is_app() || !self.nostr_enabled() {
+            return;
+        }
+        let (put, look) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(key) = Self::current_key(&st) else { return };
+            let alone = !st.records.keys().any(|id| *id != self.ident.id);
+            let endpoints = if self.cfg.listen.is_some() {
+                st.my_endpoints.clone()
+            } else {
+                vec![]
+            };
+            let r = &mut st.rendezvous;
+            let put = alone
+                && !endpoints.is_empty()
+                && !r.newcomer_putting
+                && r.newcomer_put.is_none_or(|(at, _)| at.elapsed() >= NEWCOMER_PUT_EVERY);
+            if put {
+                r.newcomer_putting = true;
+            }
+            // A newcomer looks too: two that joined from outside meet that way.
+            let look = r.newcomers_looked.is_none_or(|at| at.elapsed() >= NEWCOMER_LOOK_EVERY);
+            if look {
+                r.newcomers_looked = Some(Instant::now());
+            }
+            (put.then_some((key, endpoints)), look.then_some(key))
+        };
+        if let Some((key, endpoints)) = put {
+            let node = self.clone();
+            tokio::spawn(async move {
+                let slot = node.ident.id.0[0] % NEWCOMER_SLOTS;
+                let ok = match seal(&key, &node.ident, &node.net, now, &endpoints, &[]) {
+                    Some(value) => {
+                        let p = newcomer_place(&key, day(now), slot);
+                        let put =
+                            nostr::put(&node.nostr_relays(), node.cfg.effective_socks(), &p, &value, now / 1000).await;
+                        info!(
+                            "rendezvous: no other node known yet - told the network's members where to connect to                              this node ({}; at {} of {} Nostr relays)",
+                            endpoints.join(", "),
+                            put.ok,
+                            put.tried
+                        );
+                        put.ok
+                    }
+                    None => 0,
+                };
+                let mut st = node.state.lock().unwrap();
+                st.rendezvous.newcomer_putting = false;
+                // Again soon if no relay took it.
+                let at = if ok == 0 {
+                    Instant::now().checked_sub(NEWCOMER_PUT_EVERY - Duration::from_secs(60))
+                } else {
+                    None
+                };
+                st.rendezvous.newcomer_put = Some((at.unwrap_or_else(Instant::now), ok));
+            });
+        }
+        if let Some(key) = look {
+            let node = self.clone();
+            tokio::spawn(async move {
+                let mut places = vec![];
+                for d in [day(now), day(now).saturating_sub(1)] {
+                    for slot in 0..NEWCOMER_SLOTS {
+                        places.push(newcomer_place(&key, d, slot));
+                    }
+                }
+                let (found, _) = nostr::get(&node.nostr_relays(), node.cfg.effective_socks(), &places).await;
+                for (value, _) in found.into_iter().flatten() {
+                    if let Some((id, f)) = open_entry(&key, &value, &node.net, now_ms()) {
+                        node.newcomer_found(id, f);
+                    }
+                }
+            });
+        }
+    }
+
+    /// A newcomer's entry: connect to it if it is new to us.
+    fn newcomer_found(self: &Arc<Self>, id: NodeId, found: Found) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if id == self.ident.id
+                || st.records.contains_key(&id)
+                || st.banned.contains_key(&id)
+                || st.links.contains_key(&id)
+                || found.ep.is_empty()
+            {
+                return;
+            }
+            let fresh = found.ep.iter().any(|e| !st.newcomer_hints.contains_key(e));
+            if fresh {
+                info!("rendezvous: new node {id} is at {} - connecting", found.ep.join(", "));
+            }
+            for e in found.ep {
+                st.backoff.remove(&format!("boot:{e}"));
+                st.newcomer_hints.insert(e, Instant::now());
+            }
+        }
+        self.dial_now();
+    }
+
     /// A node's entry found (in the DHT or at a relay): try its addresses now.
     fn rendezvous_found(self: &Arc<Self>, id: NodeId, found: Found) {
         let mut st = self.state.lock().unwrap();
@@ -663,6 +798,19 @@ impl Node {
             }
             _ if st.my_endpoints.is_empty() && self.punch_candidates().is_empty() => {}
             _ => parts.push("not published yet".into()),
+        }
+        if let Some((at, ok)) = r
+            .newcomer_put
+            .filter(|_| !st.records.keys().any(|id| *id != self.ident.id))
+        {
+            parts.push(if ok > 0 {
+                format!(
+                    "announced as a new node {} ago (members connect to it from behind their firewalls)",
+                    ago(at.elapsed().as_secs())
+                )
+            } else {
+                "announcing as a new node: no Nostr relay took it (trying again)".into()
+            });
         }
         let found = st.dht_hints.values().filter(|(_, at)| at.elapsed() < HINT_TTL).count();
         if found > 0 {

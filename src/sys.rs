@@ -586,6 +586,12 @@ pub fn login_users() -> Vec<(String, std::path::PathBuf)> {
     out
 }
 
+/// iOS: no login accounts (an app's sandbox).
+#[cfg(target_os = "ios")]
+pub fn login_users() -> Vec<(String, std::path::PathBuf)> {
+    vec![]
+}
+
 /// Windows: the profiles in C:\\Users (names in lower case, as on the other systems).
 #[cfg(windows)]
 pub fn login_users() -> Vec<(String, std::path::PathBuf)> {

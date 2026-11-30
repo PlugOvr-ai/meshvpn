@@ -1,0 +1,312 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+		265BC4FD28C528304F1AC67C = {isa = PBXBuildFile; fileRef = 86081438901D997A0AB153CB; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+
+		D799BAE6088A90139B415FCC = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 98F54143AB4E86B28C3AFEE0;
+			proxyType = 1;
+			remoteGlobalIDString = E9AAE873372BDB57E44EE412;
+			remoteInfo = PacketTunnel;
+		};
+
+		CFFF27C96089B93150F3553B = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				265BC4FD28C528304F1AC67C,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		6D795F13C8C22E022040EE00 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = meshvpn.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		86081438901D997A0AB153CB = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		4525BD43A1B939FAAE818285 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				Bridging.h,
+			);
+			target = E9AAE873372BDB57E44EE412;
+		};
+		3A2A88DEEFF3D1D23E496597 = {isa = PBXFileSystemSynchronizedRootGroup; path = MeshVPN; sourceTree = "<group>"; };
+		5067364C61898CD19EFF1FD3 = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (4525BD43A1B939FAAE818285, ); path = PacketTunnel; sourceTree = "<group>"; };
+
+		12384B5908BE5FE5B3301CEE = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EC12BB4ADC1EB5A41FF93E0C = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2D764CD838DB39F040AA7EC4 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		18F92ED05B4C1EDBD2016BBC = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		06F5DC629BD46AAFD46564D1 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9604239FF042080C4906DB54 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		EDA6D6223944636B9C5B54AA = {
+			isa = PBXGroup;
+			children = (
+				3A2A88DEEFF3D1D23E496597,
+				5067364C61898CD19EFF1FD3,
+				FBDC4F23F93125BBEEAE800C,
+			);
+			sourceTree = "<group>";
+		};
+		FBDC4F23F93125BBEEAE800C = {
+			isa = PBXGroup;
+			children = (
+				6D795F13C8C22E022040EE00,
+				86081438901D997A0AB153CB,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+
+		4F6027D858B72CC70E5CC8E9 /* MeshVPN */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3ADB3100893F0122E432328D;
+			buildPhases = (
+				2D764CD838DB39F040AA7EC4,
+				12384B5908BE5FE5B3301CEE,
+				06F5DC629BD46AAFD46564D1,
+				CFFF27C96089B93150F3553B,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				E9FAD0C6CD43534327C0AF90,
+			);
+			fileSystemSynchronizedGroups = (
+				3A2A88DEEFF3D1D23E496597,
+			);
+			name = MeshVPN;
+			productName = MeshVPN;
+			productReference = 6D795F13C8C22E022040EE00;
+			productType = "com.apple.product-type.application";
+		};
+		E9AAE873372BDB57E44EE412 /* PacketTunnel */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E5E53A59FE0004541F5687FE;
+			buildPhases = (
+				18F92ED05B4C1EDBD2016BBC,
+				EC12BB4ADC1EB5A41FF93E0C,
+				9604239FF042080C4906DB54,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				5067364C61898CD19EFF1FD3,
+			);
+			name = PacketTunnel;
+			productName = PacketTunnel;
+			productReference = 86081438901D997A0AB153CB;
+			productType = "com.apple.product-type.app-extension";
+		};
+
+		98F54143AB4E86B28C3AFEE0 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+			};
+			buildConfigurationList = B71CECF99D32F8E811761269;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = EDA6D6223944636B9C5B54AA;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = FBDC4F23F93125BBEEAE800C;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4F6027D858B72CC70E5CC8E9,
+				E9AAE873372BDB57E44EE412,
+			);
+		};
+
+		E9FAD0C6CD43534327C0AF90 = {
+			isa = PBXTargetDependency;
+			target = E9AAE873372BDB57E44EE412;
+			targetProxy = D799BAE6088A90139B415FCC;
+		};
+
+		CEC25DBC9F463CC1CC34CC84 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = "NO";
+				CLANG_ENABLE_MODULES = "YES";
+				SWIFT_VERSION = "5.0";
+				IPHONEOS_DEPLOYMENT_TARGET = "16.0";
+				SDKROOT = "iphoneos";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				CODE_SIGN_STYLE = "Automatic";
+				MARKETING_VERSION = "0.1";
+				CURRENT_PROJECT_VERSION = "1";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				ONLY_ACTIVE_ARCH = "YES";
+				ENABLE_TESTABILITY = "YES";
+				DEBUG_INFORMATION_FORMAT = "dwarf";
+			};
+			name = Debug;
+		};
+		8456983ABBF079E76AB41CC8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = "NO";
+				CLANG_ENABLE_MODULES = "YES";
+				SWIFT_VERSION = "5.0";
+				IPHONEOS_DEPLOYMENT_TARGET = "16.0";
+				SDKROOT = "iphoneos";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				CODE_SIGN_STYLE = "Automatic";
+				MARKETING_VERSION = "0.1";
+				CURRENT_PROJECT_VERSION = "1";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				ONLY_ACTIVE_ARCH = "NO";
+				ENABLE_TESTABILITY = "NO";
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+			};
+			name = Release;
+		};
+		C04B9FE62C59E3D8C4B43BE4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "ai.plugovr.meshvpn";
+				PRODUCT_NAME = "meshvpn";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "meshvpn";
+				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait";
+				CODE_SIGN_ENTITLEMENTS = "Entitlements/MeshVPN.entitlements";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+			};
+			name = Debug;
+		};
+		B82617E99FBCD53BB0059C00 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "ai.plugovr.meshvpn";
+				PRODUCT_NAME = "meshvpn";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "meshvpn";
+				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait";
+				CODE_SIGN_ENTITLEMENTS = "Entitlements/MeshVPN.entitlements";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+			};
+			name = Release;
+		};
+		0D9E57F01D99EC0D6F45A5DD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "ai.plugovr.meshvpn.PacketTunnel";
+				PRODUCT_NAME = "PacketTunnel";
+				INFOPLIST_FILE = "PacketTunnel/Info.plist";
+				GENERATE_INFOPLIST_FILE = "YES";
+				CODE_SIGN_ENTITLEMENTS = "Entitlements/PacketTunnel.entitlements";
+				SKIP_INSTALL = "YES";
+				SWIFT_OBJC_BRIDGING_HEADER = "PacketTunnel/Bridging.h";
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/../mobile/target/aarch64-apple-ios/release";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(PROJECT_DIR)/../mobile/target/aarch64-apple-ios-sim/release";
+				OTHER_LDFLAGS = "-lmeshvpn_mobile -lresolv -framework Security -framework SystemConfiguration";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Debug;
+		};
+		A896104657F5F55E5F431D0A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "ai.plugovr.meshvpn.PacketTunnel";
+				PRODUCT_NAME = "PacketTunnel";
+				INFOPLIST_FILE = "PacketTunnel/Info.plist";
+				GENERATE_INFOPLIST_FILE = "YES";
+				CODE_SIGN_ENTITLEMENTS = "Entitlements/PacketTunnel.entitlements";
+				SKIP_INSTALL = "YES";
+				SWIFT_OBJC_BRIDGING_HEADER = "PacketTunnel/Bridging.h";
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/../mobile/target/aarch64-apple-ios/release";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(PROJECT_DIR)/../mobile/target/aarch64-apple-ios-sim/release";
+				OTHER_LDFLAGS = "-lmeshvpn_mobile -lresolv -framework Security -framework SystemConfiguration";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Release;
+		};
+
+		B71CECF99D32F8E811761269 /* Build configuration list for PBXProject "MeshVPN" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CEC25DBC9F463CC1CC34CC84 /* Debug */,
+				8456983ABBF079E76AB41CC8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		3ADB3100893F0122E432328D /* Build configuration list for PBXNativeTarget "MeshVPN" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C04B9FE62C59E3D8C4B43BE4 /* Debug */,
+				B82617E99FBCD53BB0059C00 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E5E53A59FE0004541F5687FE /* Build configuration list for PBXNativeTarget "PacketTunnel" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0D9E57F01D99EC0D6F45A5DD /* Debug */,
+				A896104657F5F55E5F431D0A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = 98F54143AB4E86B28C3AFEE0 /* Project object */;
+}

@@ -33,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGE = "meshvpn-e2e"
 BINARY = None
 DESKTOP_BUNDLE = None
+MOBILE_DEMO = None
 FULL_RUN = None
 DEPLOY_SH = os.path.join(HERE, "..", "..", "deploy.sh")
 INSTALL_SH = os.path.join(HERE, "..", "..", "install.sh")
@@ -1248,6 +1249,36 @@ def test_join_nostr(lab):
 
 
 @test
+def test_newcomer_nostr(lab):
+    """A node joins from outside while every member is behind a firewall that lets nothing in
+    (the invite's addresses are out of its reach): it tells the members through a Nostr relay
+    where it is, and a member connects out to it."""
+    net = lab.network("pub", subnet="198.51.106.0/24")
+    relay, url = nostr_relay(lab, [net])
+    hub = lab.node("hub", [net], ip="198.51.106.10")
+    b = lab.node("b", [net], ip="198.51.106.20")
+    env = f"MESHVPN_TEST_NOSTR_RELAYS={url}"
+    hub.mv("init --name hub")
+    # The company firewall: answers only, nothing new comes in.
+    hub.sh("""
+        iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -A INPUT -i lo -j ACCEPT
+        iptables -A INPUT -p tcp --dport 7870 -j DROP
+        iptables -A INPUT -p udp --dport 7870 -j DROP
+    """)
+    hub.up(env)
+    b.mv(f"join {invite(hub)} --name b --endpoint 198.51.106.20:7870")
+    b.up(env)
+    wait(lambda: "announced as a new node" in (b.status().get("rendezvous") or ""),
+         "b announced itself", timeout=90, interval=2)
+    # Members look every 5 minutes.
+    wait(lambda: hub.online("b") and b.online("hub"), "the hub connected out to b", timeout=420, interval=3)
+    check("rendezvous: new node" in hub.log(), "found in the newcomers' place")
+    check(ping(b, "hub.mesh", 3), "traffic between them")
+    check("announced as a new node" not in (b.status().get("rendezvous") or ""), "status no longer says new node")
+
+
+@test
 def test_punch_ipv6(lab):
     """Two nodes behind stateful IPv6 firewalls (home router, mobile network), no node anyone can
     connect to, no port forward: they connect by hole punching over IPv6 (UDP and TCP)."""
@@ -1879,6 +1910,69 @@ def test_lan_devices(lab):
     check("meshvpn-lan" not in gw.sh("iptables-save"), "lan rm should take the rules away")
     wait(lambda: not client.mvj("lan")["devices"], "client forgets the device", 30)
     check("hello-nas" not in get(client, "http://nas.mesh:8000/"), "the device is no longer reached")
+
+
+@test
+def test_mobile(lab):
+    """The app interface (the iOS extension's): a node without TUN device joins, finds names through the tunnel's DNS and pings nodes and a LAN device."""
+    check(MOBILE_DEMO, "needs --mobile-demo (cd mobile && cargo build --release)")
+    net = lab.network("net", internal=True)
+    lan = lab.network("lan", internal=True, subnet="192.168.78.0/24")
+    hub = lab.node("hub", [net, lan], sysctls=["net.ipv4.ip_forward=1"])
+    box = lab.node("box", [net], caps=False)
+    phone = lab.node("phone", [net], caps=False, install=False)
+    nas = lab.node("nas", [lan], install=False)
+    run(["docker", "cp", MOBILE_DEMO, f"{phone.c}:/usr/local/bin/meshvpn-mobile-demo"])
+    hub.mv(f"init --name hub --endpoint {hub.c}:7870")
+    hub.up()
+    box.mv(f"join {invite(hub)} --name box")
+    box.up()
+    wait(lambda: hub.online("box"), "box online")
+    hub.mv(f"lan add nas {nas.net_ip(lan)}")
+    demo = lambda args: phone.sh(f"meshvpn-mobile-demo /tmp/phone {args} --timeout 60", ok=False, timeout=120)  # noqa: E731
+    p = demo(f"--join {invite(hub)} --name phone --ping hub.mesh")
+    check(p.returncode == 0 and "reply from" in p.stdout, f"phone pings hub.mesh: {p.stdout}{p.stderr}")
+    check("phone" in hub.mv("status"), "the hub lists the phone")
+    for target in ("box.mesh", "nas.mesh"):
+        p = demo(f"--ping {target}")
+        check(p.returncode == 0 and "reply from" in p.stdout, f"phone pings {target}: {p.stdout}{p.stderr}")
+    p = demo("--ping nothing.mesh --timeout 5")
+    check(p.returncode != 0 and "not found" in p.stdout, f"unknown names aren't found: {p.stdout}{p.stderr}")
+
+
+@test
+def test_mobile_idle(lab):
+    """Measurement, not a check: what an idle phone (the app interface) sends and receives per minute."""
+    check(MOBILE_DEMO, "needs --mobile-demo")
+    net = lab.network("net", internal=True)
+    hub = lab.node("hub", [net])
+    hub.mv(f"init --name hub --endpoint {hub.c}:7870")
+    hub.up()
+    others = []
+    for i in range(4):
+        n = lab.node(f"n{i}", [net])
+        n.mv(f"join {invite(hub)} --name n{i}")
+        n.up()
+        others.append(n)
+    for n in others:
+        wait(lambda n=n: hub.online(n.name), f"{n.name} online")
+    phone = lab.node("phone", [net], caps=False, install=False)
+    run(["docker", "cp", MOBILE_DEMO, f"{phone.c}:/usr/local/bin/meshvpn-mobile-demo"])
+    phone.sh(f"(meshvpn-mobile-demo /tmp/phone --join {invite(hub)} --name phone > /tmp/demo.log 2>&1 &)")
+    wait(lambda: hub.online("phone"), "phone online", 60)
+    time.sleep(int(os.environ.get("IDLE_WARMUP", "60")))
+    stats = lambda: [int(phone.sh(f"cat /sys/class/net/eth0/statistics/{k}").strip()) for k in ("tx_packets", "rx_packets", "tx_bytes", "rx_bytes")]  # noqa: E731
+    secs = int(os.environ.get("IDLE_SECS", "300"))
+    a = stats()
+    time.sleep(secs)
+    b = stats()
+    per_min = [(y - x) * 60 / secs for x, y in zip(a, b)]
+    print(f"IDLE phone, 5 other nodes, per minute: tx {per_min[0]:.0f} pkts / {per_min[2]:.0f} B, rx {per_min[1]:.0f} pkts / {per_min[3]:.0f} B", flush=True)
+    tcp = phone.sh("cat /proc/net/tcp | tail -n +2 | wc -l").strip()
+    print(f"IDLE tcp sockets: {tcp}", flush=True)
+    last = [l for l in phone.sh("cat /tmp/demo.log").splitlines() if l.startswith("STATUS")][-1]
+    print(f"IDLE phone's view: {last}", flush=True)
+    check(last == "STATUS online 5/5", f"the phone should see every node online: {last}")
 
 
 @test
@@ -3365,11 +3459,12 @@ def test_desktop_stuck(lab):
 
 
 def main():
-    global BINARY, DESKTOP_BUNDLE, FULL_RUN
+    global BINARY, DESKTOP_BUNDLE, FULL_RUN, MOBILE_DEMO
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", required=True, help="static meshvpn binary to test")
     ap.add_argument("--desktop-bundle", help="meshvpn-desktop-<arch>.tar.gz (desktop/build-bundle.sh) for the desktop test")
     ap.add_argument("--desktop-full", help="meshvpn-full-<arch>.run (desktop/make-run.sh), adds the desktop_full tests")
+    ap.add_argument("--mobile-demo", help="static meshvpn-mobile-demo (mobile/), adds the mobile test")
     ap.add_argument("-j", "--jobs", type=int, default=3, help="tests in parallel")
     ap.add_argument("--keep", action="store_true", help="keep containers of failed tests for debugging")
     ap.add_argument("--list", action="store_true")
@@ -3382,7 +3477,9 @@ def main():
     BINARY = os.path.abspath(a.binary)
     DESKTOP_BUNDLE = a.desktop_bundle and os.path.abspath(a.desktop_bundle)
     FULL_RUN = a.desktop_full and os.path.abspath(a.desktop_full)
-    names = a.tests or [n for n in TESTS if not n.startswith("desktop_full") or FULL_RUN]
+    MOBILE_DEMO = a.mobile_demo and os.path.abspath(a.mobile_demo)
+    names = a.tests or [n for n in TESTS if (not n.startswith("desktop_full") or FULL_RUN)
+                        and (n not in ("mobile", "mobile_idle") or MOBILE_DEMO) and n != "mobile_idle"]
     unknown = [n for n in names if n not in TESTS]
     if unknown:
         print(f"unknown tests: {unknown}; see --list")

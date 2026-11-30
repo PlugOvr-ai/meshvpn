@@ -8,6 +8,18 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.18] - 2026-11-30
+
+### Added
+- A node that joined from outside while all members sit behind a firewall that lets nothing in
+  now gets connected automatically. Before, its invite named only addresses it couldn't reach, and
+  it stayed on "No other nodes known yet". Now, while it knows no other node, it leaves its address
+  in a shared place of the network on the Nostr relays, and members look there every 5 minutes and
+  connect out to it. Status shows "announced as a new node". The members need this version too.
+- Groundwork for an iOS app: the core can run inside an app, with packets passed in and out by
+  the app instead of a TUN device. Phones use a battery-saving profile: about 10 packets a minute
+  while idle instead of about 200. Nodes understand this profile and serve as anchors for phones.
+
 ## [0.34.17] - 2026-11-29
 
 ### Added

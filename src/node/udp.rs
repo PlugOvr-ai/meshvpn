@@ -335,8 +335,11 @@ impl Node {
         let peers: Vec<(NodeId, Vec<SocketAddr>)> = st
             .records
             .values()
-            // In a big network only towards the nodes we talk to or keep a link to.
-            .filter(|r| self.wanted(&st, &r.info.id))
+            // In a big network only towards the nodes we talk to or keep a link to; on quiet links
+            // (a phone's) only while traffic flows.
+            .filter(|r| {
+                self.wanted(&st, &r.info.id) && (!self.quiet_link(&st, &r.info.id) || Self::talking_to(&st, &r.info.id))
+            })
             .map(|r| {
                 let id = r.info.id;
                 if self.is_online(&st, &id) {
@@ -1180,6 +1183,8 @@ mod tests {
             details: 0,
             ip_index: 0,
             lan_devices: vec![],
+            quiet: false,
+            quiet_links: false,
         }
     }
 

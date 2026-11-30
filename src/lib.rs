@@ -28,6 +28,7 @@ mod keys;
 mod launch;
 mod link;
 mod mcp;
+pub mod mobile;
 mod net;
 mod netcheck;
 mod networks;
