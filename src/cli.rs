@@ -1471,10 +1471,44 @@ fn real_main(cli: Cli) -> Result<i32> {
             if !json {
                 eprintln!("fetching {id}...");
             }
-            let req = control::Request::Fetch { id, dest, owner };
-            if let control::Response::Message { text } =
-                tokio::runtime::Runtime::new()?.block_on(control::request(&dir, &req))?
-            {
+            let req = control::Request::Fetch {
+                id: id.clone(),
+                dest: dest.clone(),
+                owner,
+            };
+            let rt = tokio::runtime::Runtime::new()?;
+            let res = rt.block_on(async {
+                let fetch = control::request(&dir, &req);
+                tokio::pin!(fetch);
+                let tty = unsafe { libc::isatty(2) } == 1;
+                // Progress on stderr: a line kept up to date on a terminal, else one every 30 s
+                // (logs, agents).
+                let every = std::time::Duration::from_secs(if tty { 1 } else { 30 });
+                let mut last = String::new();
+                loop {
+                    tokio::select! {
+                        r = &mut fetch => {
+                            if tty && !last.is_empty() {
+                                eprint!("\r\x1b[K");
+                            }
+                            break r;
+                        }
+                        _ = tokio::time::sleep(every), if !json => {
+                            let p = control::request(&dir, &control::Request::FetchProgress { id: Some(id.clone()) }).await;
+                            let Ok(control::Response::Message { text }) = p else { continue };
+                            let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
+                            let Some(p) = list.iter().find(|p| p["dest"].as_str() == Some(dest.as_str())) else { continue };
+                            last = fetch_progress_line(p);
+                            if tty {
+                                eprint!("\r\x1b[K{last}");
+                            } else {
+                                eprintln!("{last}");
+                            }
+                        }
+                    }
+                }
+            })?;
+            if let control::Response::Message { text } = res {
                 let v: serde_json::Value = serde_json::from_str(&text)?;
                 if json {
                     println!("{v}");
@@ -4753,6 +4787,34 @@ fn cp_label(dir: &str, targets: &[agent::NodeView]) -> String {
     }
 }
 
+/// `meshvpn fetch`'s progress line.
+fn fetch_progress_line(p: &serde_json::Value) -> String {
+    let n = |k: &str| p[k].as_u64().unwrap_or(0);
+    let secs = p["seconds"].as_f64().unwrap_or(0.0);
+    if p["preparing"] == true {
+        return format!(
+            "preparing {} files (checking what is there already) - {:.0}s",
+            n("files"),
+            secs
+        );
+    }
+    let (done, total) = (n("done"), n("total").max(1));
+    let rate = done as f64 / secs.max(0.1);
+    let left = if rate > 0.0 {
+        let s = (total.saturating_sub(done) as f64 / rate) as u64;
+        format!(", about {}m{:02}s left", s / 60, s % 60)
+    } else {
+        String::new()
+    };
+    format!(
+        "{:.0}%  {} of {}  {}/s{left}",
+        done as f64 * 100.0 / total as f64,
+        human_bytes(done),
+        human_bytes(total),
+        human_bytes(rate as u64)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4768,6 +4830,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn fetch_progress() {
+        let p = serde_json::json!({"preparing": true, "files": 112215, "seconds": 3.0});
+        assert!(fetch_progress_line(&p).starts_with("preparing 112215 files"));
+        let p = serde_json::json!({"preparing": false, "done": 50u64 << 30, "total": 100u64 << 30, "seconds": 100.0});
+        let line = fetch_progress_line(&p);
+        assert!(line.starts_with("50%") && line.contains("left"), "{line}");
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split(' ').map(String::from).collect()

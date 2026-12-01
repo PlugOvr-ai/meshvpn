@@ -12,7 +12,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
@@ -72,6 +72,7 @@ fn file_mode(meta: &std::fs::Metadata) -> u32 {
     }
 }
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -83,7 +84,16 @@ use crate::proto::ObjectAd;
 
 pub const PORT: u16 = 7871;
 const CHUNK: u64 = 4 * 1024 * 1024;
-const WORKERS: usize = 8;
+/// Requests a fetch has going at once (each a chunk, or a batch of small files).
+const WORKERS: usize = 16;
+/// Small files go many to a request (`Req::Files`): one round trip and one disk turn for a
+/// folder of source files instead of one each. At most this many, and this many bytes.
+const BATCH_FILES: usize = 256;
+const BATCH_BYTES: u64 = CHUNK;
+/// A file this small goes into batches.
+const SMALL_FILE: u64 = 1 << 20;
+/// Chunk reads (or batches) a server has going at once, each up to a chunk in memory.
+static SERVE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 const MISSING: u64 = u64::MAX;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -167,7 +177,50 @@ impl Stored {
 /// Shared objects of this node, kept in `<dir>/objects/<id>.json`.
 pub struct Store {
     dir: PathBuf,
-    objects: Mutex<HashMap<String, Stored>>,
+    objects: Mutex<HashMap<String, Arc<Stored>>>,
+    /// Fetches running on this node, by destination (`meshvpn fetch` shows their progress).
+    fetching: Mutex<HashMap<PathBuf, Arc<Progress>>>,
+}
+
+/// How far a running fetch is.
+pub struct Progress {
+    id: String,
+    dest: PathBuf,
+    name: Mutex<String>,
+    started: Instant,
+    /// Still creating files and checking what is there already.
+    preparing: std::sync::atomic::AtomicBool,
+    files: AtomicU64,
+    /// Bytes to fetch, fetched, and found there already.
+    total: AtomicU64,
+    done: AtomicU64,
+    reused: AtomicU64,
+}
+
+impl Progress {
+    fn json(&self) -> serde_json::Value {
+        use std::sync::atomic::Ordering::Relaxed;
+        serde_json::json!({
+            "id": self.id,
+            "dest": self.dest,
+            "name": *self.name.lock().unwrap(),
+            "preparing": self.preparing.load(Relaxed),
+            "files": self.files.load(Relaxed),
+            "total": self.total.load(Relaxed),
+            "done": self.done.load(Relaxed),
+            "reused": self.reused.load(Relaxed),
+            "seconds": self.started.elapsed().as_secs_f64(),
+        })
+    }
+}
+
+/// Takes a fetch off the list when it ends, however it ends.
+struct Running<'a>(&'a Store, PathBuf);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetching.lock().unwrap().remove(&self.1);
+    }
 }
 
 impl Store {
@@ -182,7 +235,7 @@ impl Store {
                 continue;
             };
             if s.intact() {
-                objects.insert(s.id.clone(), s);
+                objects.insert(s.id.clone(), Arc::new(s));
             } else {
                 warn!(
                     "shared object {} ({}) changed or is gone - no longer shared",
@@ -193,6 +246,7 @@ impl Store {
         Store {
             dir,
             objects: Mutex::new(objects),
+            fetching: Mutex::new(HashMap::new()),
         }
     }
 
@@ -204,7 +258,7 @@ impl Store {
             .lock()
             .unwrap()
             .values()
-            .map(Stored::ad)
+            .map(|s| s.ad())
             .filter(|a| crate::proto::clean_text(&a.name))
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
@@ -212,14 +266,28 @@ impl Store {
         v
     }
 
-    fn get(&self, id: &str) -> Option<Stored> {
+    /// The fetches running here, for `meshvpn fetch`'s progress (`id`: only that object's).
+    pub fn progress(&self, id: Option<&str>) -> serde_json::Value {
+        let v: Vec<serde_json::Value> = self
+            .fetching
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| id.is_none_or(|i| p.id == i))
+            .map(|p| p.json())
+            .collect();
+        serde_json::Value::Array(v)
+    }
+
+    /// (Shared, not copied: a dataset's file list can be large, and every chunk served asks.)
+    fn get(&self, id: &str) -> Option<Arc<Stored>> {
         self.objects.lock().unwrap().get(id).cloned()
     }
 
     fn add(&self, s: Stored) -> Result<()> {
         crate::config::create_dir(&self.dir)?;
         crate::config::write_private(&self.dir.join(format!("{}.json", s.id)), &serde_json::to_vec(&s)?)?;
-        self.objects.lock().unwrap().insert(s.id.clone(), s);
+        self.objects.lock().unwrap().insert(s.id.clone(), Arc::new(s));
         Ok(())
     }
 
@@ -232,28 +300,47 @@ impl Store {
 // ---------------------------------------------------------------------------------------------
 // Sharing
 
-fn hash_file(path: &Path, size: u64) -> Result<Vec<String>> {
-    let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut chunks = vec![];
-    let mut buf = vec![0u8; CHUNK as usize];
-    let mut off = 0u64;
-    loop {
-        let want = (size - off).min(CHUNK) as usize;
-        f.read_exact_at(&mut buf[..want], off)?;
-        chunks.push(blake3::hash(&buf[..want]).to_hex().to_string());
-        off += want as u64;
-        if off >= size {
-            break;
+/// `f(0..n)` on all cores (at most 32 threads), results in order.
+pub(crate) fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |t| t.get())
+        .clamp(1, 32)
+        .min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    *out[i].lock().unwrap() = Some(f(i));
+                }
+            });
         }
-    }
-    Ok(chunks)
+    });
+    out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+}
+
+/// BLAKE3 of chunk `index` of a file of `size` bytes (hex).
+fn hash_chunk(path: &Path, size: u64, index: u64) -> Result<String> {
+    let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let off = index * CHUNK;
+    let mut buf = vec![0u8; size.saturating_sub(off).min(CHUNK) as usize];
+    f.read_exact_at(&mut buf, off)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(blake3::hash(&buf).to_hex().to_string())
 }
 
 /// Builds the manifest of a file or directory (blocking).
 pub fn build(path: &Path, name: Option<String>) -> Result<Stored> {
     let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
     let root = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let mut files = vec![];
+    // The files first, then their chunks hashed on all cores (a dataset is many small files
+    // or a few large ones: chunks, not files, are what gets spread).
+    let mut found = vec![];
     let mut stack = vec![path.clone()];
     while let Some(p) = stack.pop() {
         let meta = std::fs::symlink_metadata(&p)?;
@@ -262,14 +349,31 @@ pub fn build(path: &Path, name: Option<String>) -> Result<Stored> {
                 stack.push(e?.path());
             }
         } else if meta.is_file() {
-            let rel = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
-            files.push(FileEntry {
-                path: rel,
-                size: meta.len(),
-                mode: file_mode(&meta),
-                chunks: hash_file(&p, meta.len())?,
-            });
+            found.push((p, meta.len(), file_mode(&meta)));
         }
+    }
+    let work: Vec<(usize, u64)> = found
+        .iter()
+        .enumerate()
+        .flat_map(|(fi, (_, size, _))| (0..size.div_ceil(CHUNK).max(1)).map(move |ci| (fi, ci)))
+        .collect();
+    let hashes = parallel(work.len(), |i| {
+        let (fi, ci) = work[i];
+        hash_chunk(&found[fi].0, found[fi].1, ci)
+    });
+    let mut files: Vec<FileEntry> = vec![];
+    let mut hashes = hashes.into_iter();
+    for (p, size, mode) in &found {
+        let chunks = hashes
+            .by_ref()
+            .take(size.div_ceil(CHUNK).max(1) as usize)
+            .collect::<Result<Vec<_>>>()?;
+        files.push(FileEntry {
+            path: p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/"),
+            size: *size,
+            mode: *mode,
+            chunks,
+        });
     }
     if files.is_empty() {
         bail!("{}: nothing to share", path.display());
@@ -494,6 +598,11 @@ enum Req {
         id: String,
         file: usize,
         index: usize,
+    },
+    /// Whole files of one chunk each, in one answer (0.34.19).
+    Files {
+        id: String,
+        files: Vec<usize>,
     },
     /// Throughput test: data follows until the sender closes; the answer is how much arrived.
     Sink,
@@ -825,41 +934,71 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             Req::VolPut { .. } | Req::VolCommit { .. } => bail!("no volumes here"),
             Req::Chunk { id, file, index } => match node.shares.get(&id) {
-                Some(s) if file < s.manifest.files.len() && index < s.manifest.files[file].chunks.len() => {
-                    let path = s.file(file);
-                    let size = s.manifest.files[file].size;
-                    let cs = s.manifest.chunk_size;
-                    let want = s.manifest.files[file].chunks[index].clone();
+                Some(s) => {
                     // A few reads at once (each holds up to a whole chunk in memory).
-                    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-                    let _permit = READS.acquire().await;
-                    tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-                        let off = index as u64 * cs;
-                        let mut buf = vec![0u8; (size.saturating_sub(off)).min(cs) as usize];
-                        let mut o = std::fs::OpenOptions::new();
-                        o.read(true);
-                        #[cfg(unix)]
-                        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                        let f = o.open(path).ok()?;
-                        // A regular file only (not a device a directory link leads to).
-                        if !f.metadata().ok()?.is_file() {
-                            return None;
+                    let _permit = SERVE_READS.acquire().await;
+                    tokio::task::spawn_blocking(move || read_chunk(&s, file, index))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            },
+            // Many small files in one answer: each as its length (or `MISSING`) and its bytes.
+            Req::Files { id, files } => match node.shares.get(&id) {
+                Some(s) => {
+                    let sizes: Option<u64> = files
+                        .iter()
+                        .map(|&f| s.manifest.files.get(f).filter(|e| e.chunks.len() == 1).map(|e| e.size))
+                        .sum();
+                    if files.len() > BATCH_FILES || sizes.is_none_or(|b| b > BATCH_BYTES) {
+                        bail!("batch too large");
+                    }
+                    let _permit = SERVE_READS.acquire().await;
+                    tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::with_capacity(sizes.unwrap_or(0) as usize + 8 * files.len());
+                        for f in files {
+                            match read_chunk(&s, f, 0) {
+                                Some(d) => {
+                                    out.extend_from_slice(&(d.len() as u64).to_be_bytes());
+                                    out.extend_from_slice(&d);
+                                }
+                                None => out.extend_from_slice(&MISSING.to_be_bytes()),
+                            }
                         }
-                        f.read_exact_at(&mut buf, off).ok()?;
-                        // Only what was shared: a file changed (or swapped for a link to another
-                        // one) since then gives nothing.
-                        (blake3::hash(&buf).to_hex().as_str() == want).then_some(buf)
+                        out
                     })
                     .await
                     .ok()
-                    .flatten()
                 }
-                _ => None,
+                None => None,
             },
         };
         answer(&mut w, &mut mac, data.as_deref()).await?;
     }
     Ok(())
+}
+
+/// Chunk `index` of shared file `file`, if it is still what was shared.
+fn read_chunk(s: &Stored, file: usize, index: usize) -> Option<Vec<u8>> {
+    let f = s.manifest.files.get(file)?;
+    let want = f.chunks.get(index)?;
+    let cs = s.manifest.chunk_size;
+    let off = index as u64 * cs;
+    let mut buf = vec![0u8; (f.size.saturating_sub(off)).min(cs) as usize];
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let h = o.open(s.file(file)).ok()?;
+    // A regular file only (not a device a directory link leads to).
+    if !h.metadata().ok()?.is_file() {
+        return None;
+    }
+    h.read_exact_at(&mut buf, off).ok()?;
+    // Only what was shared: a file changed (or swapped for a link to another one) since then
+    // gives nothing.
+    (blake3::hash(&buf).to_hex().as_str() == want).then_some(buf)
 }
 
 /// The chunk reads one node may have going here at once.
@@ -1283,6 +1422,160 @@ async fn sink_stream(node: Arc<Node>, ip: Ipv4Addr, secs: f64) -> Option<(u64, f
     Some((got, start.elapsed().as_secs_f64()))
 }
 
+/// One of the fetch's workers: its connection, and the holder it takes chunks from.
+struct Worker {
+    node: Arc<Node>,
+    id: String,
+    holders: Vec<Holder>,
+    manifest: Arc<Manifest>,
+    dest: PathBuf,
+    report: Arc<Mutex<FetchReport>>,
+    progress: Arc<Progress>,
+    no_batch: Arc<Vec<std::sync::atomic::AtomicU8>>,
+    hi: usize,
+    conn: Option<(usize, Conn)>,
+}
+
+impl Worker {
+    /// A whole file of one chunk, small enough for a batch.
+    fn small(&self, (fi, ci): (usize, usize)) -> bool {
+        let f = &self.manifest.files[fi];
+        ci == 0 && f.chunks.len() == 1 && f.size <= SMALL_FILE
+    }
+
+    /// Whether the current holder takes batches (two failed ones: it doesn't).
+    fn batches(&self) -> bool {
+        self.no_batch[self.hi].load(std::sync::atomic::Ordering::Relaxed) < 2
+    }
+
+    async fn ensure_conn(&mut self) -> bool {
+        if self.conn.as_ref().is_none_or(|(i, _)| *i != self.hi) {
+            self.conn = connect(&self.node, &self.holders[self.hi])
+                .await
+                .ok()
+                .map(|c| (self.hi, c));
+        }
+        self.conn.is_some()
+    }
+
+    fn count(&self, bytes: u64) {
+        self.progress.done.fetch_add(bytes, Ordering::Relaxed);
+        let mut r = self.report.lock().unwrap();
+        r.bytes += bytes;
+        *r.from.entry(self.holders[self.hi].name.clone()).or_default() += bytes;
+    }
+
+    /// Small files in one request. Returns those still to fetch.
+    async fn batch(&mut self, job: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let got = if self.ensure_conn().await {
+            let req = Req::Files {
+                id: self.id.clone(),
+                files: job.iter().map(|j| j.0).collect(),
+            };
+            request(&mut self.conn.as_mut().unwrap().1, &req).await
+        } else {
+            Err(anyhow!("cannot connect"))
+        };
+        let data = match got {
+            Ok(Some(d)) => d,
+            Ok(None) => return job.to_vec(),
+            Err(_) => {
+                // An older server ends the connection at a request it doesn't know.
+                self.conn = None;
+                self.no_batch[self.hi].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return job.to_vec();
+            }
+        };
+        // Checked and written on a thread: hashing and the disk.
+        let (manifest, dest, job2) = (self.manifest.clone(), self.dest.clone(), job.to_vec());
+        let done = tokio::task::spawn_blocking(move || {
+            let mut rest = vec![];
+            let mut bytes = 0u64;
+            let mut at = 0usize;
+            for (fi, ci) in job2 {
+                let f = &manifest.files[fi];
+                let len = data
+                    .get(at..at + 8)
+                    .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+                    .unwrap_or(MISSING);
+                let body = (len != MISSING)
+                    .then(|| data.get(at + 8..(at + 8).saturating_add(len as usize)))
+                    .flatten();
+                at = match body {
+                    Some(_) => at + 8 + len as usize,
+                    None if len == MISSING && at + 8 <= data.len() => at + 8,
+                    None => data.len() + 1, // (cut short: the rest one by one)
+                };
+                let ok = body.is_some_and(|b| {
+                    blake3::hash(b).to_hex().as_str() == f.chunks[0]
+                        && std::fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(NOFOLLOW)
+                            .open(dest.join(&f.path))
+                            .and_then(|h| h.write_all_at(b, 0))
+                            .is_ok()
+                });
+                if ok {
+                    bytes += len;
+                } else {
+                    rest.push((fi, ci));
+                }
+            }
+            (rest, bytes)
+        })
+        .await;
+        match done {
+            Ok((rest, bytes)) => {
+                self.count(bytes);
+                rest
+            }
+            Err(_) => job.to_vec(),
+        }
+    }
+
+    /// One chunk, from whichever holder has it. False: none does.
+    async fn single(&mut self, fi: usize, ci: usize) -> bool {
+        let manifest = self.manifest.clone();
+        let f = &manifest.files[fi];
+        for _attempt in 0..self.holders.len() * 2 {
+            let got = if self.ensure_conn().await {
+                let req = Req::Chunk {
+                    id: self.id.clone(),
+                    file: fi,
+                    index: ci,
+                };
+                request(&mut self.conn.as_mut().unwrap().1, &req).await
+            } else {
+                Err(anyhow!("cannot connect"))
+            };
+            if let Ok(Some(data)) = got {
+                let want = f.chunks[ci].clone();
+                let path = self.dest.join(&f.path);
+                let off = ci as u64 * self.manifest.chunk_size;
+                let len = data.len() as u64;
+                let wrote = tokio::task::spawn_blocking(move || {
+                    if blake3::hash(&data).to_hex().as_str() != want {
+                        return Err(std::io::Error::other("wrong data"));
+                    }
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(NOFOLLOW)
+                        .open(path)?
+                        .write_all_at(&data, off)
+                })
+                .await;
+                if matches!(wrote, Ok(Ok(()))) {
+                    self.count(len);
+                    return true;
+                }
+            }
+            self.conn = None;
+            self.hi = (self.hi + 1) % self.holders.len();
+        }
+        false
+    }
+}
+
 #[derive(Serialize, Default, Clone)]
 pub struct FetchReport {
     pub id: String,
@@ -1311,6 +1604,23 @@ pub async fn fetch(
         bail!("object {id} not found on any online node (see meshvpn objects)");
     }
     let started = Instant::now();
+    let progress = Arc::new(Progress {
+        id: id.to_string(),
+        dest: std::path::absolute(dest).unwrap_or_else(|_| dest.to_path_buf()),
+        name: Mutex::new(String::new()),
+        started,
+        preparing: true.into(),
+        files: AtomicU64::new(0),
+        total: AtomicU64::new(0),
+        done: AtomicU64::new(0),
+        reused: AtomicU64::new(0),
+    });
+    node.shares
+        .fetching
+        .lock()
+        .unwrap()
+        .insert(progress.dest.clone(), progress.clone());
+    let _running = Running(&node.shares, progress.dest.clone());
     // The manifest, from the first holder that has it; it must hash to the id.
     let mut manifest = None;
     for h in &holders {
@@ -1324,6 +1634,8 @@ pub async fn fetch(
         }
     }
     let manifest = manifest.ok_or_else(|| anyhow!("could not get the manifest of {id} from any holder"))?;
+    *progress.name.lock().unwrap() = manifest.name.clone();
+    progress.files.store(manifest.files.len() as u64, Ordering::Relaxed);
     manifest.validate()?;
     #[cfg(unix)]
     safe_destination(dest, owner)?;
@@ -1331,21 +1643,31 @@ pub async fn fetch(
     std::fs::create_dir_all(dest)?;
     let dest = dest.canonicalize()?;
 
-    // Prepare files; chunks that are already there and correct are kept (resume).
+    // Prepare files; chunks that are already there and correct are kept (resume). Directories
+    // one by one (checked once each), files and the resume check on all cores: a dataset can be
+    // a hundred thousand files, and a resumed one a lot of data to read again.
     let man = manifest.clone();
     let root = dest.clone();
-    // (chunks to fetch, bytes already there, directories made)
+    // (chunks to fetch, bytes already there, directories and files made)
     type Prepared = (VecDeque<(usize, usize)>, u64, Vec<PathBuf>);
     let (todo, reused, mut created) = tokio::task::spawn_blocking(move || -> Result<Prepared> {
-        let mut todo = VecDeque::new();
-        let mut reused = 0;
         let mut created = vec![];
-        for (fi, f) in man.files.iter().enumerate() {
-            let path = inside(&root, &f.path, &mut created)?;
-            // Files that weren't there before are this fetch's (and so the user's, `owner`).
-            if std::fs::symlink_metadata(&path).is_err() {
-                created.push(path.clone());
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        let mut paths = Vec::with_capacity(man.files.len());
+        for f in &man.files {
+            let path = root.join(&f.path);
+            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            if !dirs.contains(&dir) {
+                inside(&root, &f.path, &mut created)?;
+                dirs.insert(dir);
             }
+            paths.push(path);
+        }
+        // Each file: (made by this fetch, bytes it had).
+        let opened = parallel(man.files.len(), |fi| -> Result<(bool, u64)> {
+            let (f, path) = (&man.files[fi], &paths[fi]);
+            // Files that weren't there before are this fetch's (and so the user's, `owner`).
+            let new = std::fs::symlink_metadata(path).is_err();
             let mut opts = std::fs::OpenOptions::new();
             let file = opts
                 .create(true)
@@ -1353,24 +1675,54 @@ pub async fn fetch(
                 .read(true)
                 .write(true)
                 .custom_flags(NOFOLLOW);
-            let file = crate::sys::private(file).open(&path)?;
-            if !file.metadata()?.is_file() {
+            let file = crate::sys::private(file).open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
                 bail!("{} is not a regular file", path.display());
             }
-            let had = file.metadata()?.len();
             file.set_len(f.size)?;
-            let mut buf = vec![0u8; man.chunk_size as usize];
-            for (ci, hash) in f.chunks.iter().enumerate() {
-                let off = ci as u64 * man.chunk_size;
-                let len = f.size.saturating_sub(off).min(man.chunk_size) as usize;
-                if off + len as u64 <= had
-                    && file.read_exact_at(&mut buf[..len], off).is_ok()
-                    && blake3::hash(&buf[..len]).to_hex().as_str() == hash
-                {
-                    reused += len as u64;
-                } else {
-                    todo.push_back((fi, ci));
-                }
+            Ok((new, meta.len()))
+        });
+        let mut had = vec![0u64; man.files.len()];
+        for (fi, o) in opened.into_iter().enumerate() {
+            let (new, len) = o?;
+            if new {
+                created.push(paths[fi].clone());
+            }
+            had[fi] = len;
+        }
+        // Chunks that may be there already, checked on all cores.
+        let cs = man.chunk_size;
+        let all: Vec<(usize, usize)> = man
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(fi, f)| (0..f.chunks.len()).map(move |ci| (fi, ci)))
+            .collect();
+        let kept = parallel(all.len(), |i| -> u64 {
+            let (fi, ci) = all[i];
+            let f = &man.files[fi];
+            let off = ci as u64 * cs;
+            let len = f.size.saturating_sub(off).min(cs);
+            if off + len > had[fi] || had[fi] == 0 {
+                return u64::MAX;
+            }
+            let mut buf = vec![0u8; len as usize];
+            let ok = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(NOFOLLOW)
+                .open(&paths[fi])
+                .and_then(|h| h.read_exact_at(&mut buf, off))
+                .is_ok()
+                && blake3::hash(&buf).to_hex().as_str() == f.chunks[ci];
+            if ok { len } else { u64::MAX }
+        });
+        let mut todo = VecDeque::new();
+        let mut reused = 0;
+        for (i, k) in kept.into_iter().enumerate() {
+            match k {
+                u64::MAX => todo.push_back(all[i]),
+                n => reused += n,
             }
         }
         Ok((todo, reused, created))
@@ -1381,80 +1733,75 @@ pub async fn fetch(
     }
 
     let total_chunks = todo.len();
+    let to_fetch: u64 = todo
+        .iter()
+        .map(|&(fi, ci)| {
+            let f = &manifest.files[fi];
+            f.size
+                .saturating_sub(ci as u64 * manifest.chunk_size)
+                .min(manifest.chunk_size)
+        })
+        .sum();
+    progress.total.store(to_fetch, Ordering::Relaxed);
+    progress.reused.store(reused, Ordering::Relaxed);
+    progress.preparing.store(false, Ordering::Relaxed);
     let queue = Arc::new(Mutex::new(todo));
     let report = Arc::new(Mutex::new(FetchReport::default()));
     let failed = Arc::new(Mutex::new(None::<String>));
     let manifest = Arc::new(manifest);
+    // Holders that turned out not to know batches (older versions): single requests to them.
+    let no_batch: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        Arc::new(holders.iter().map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
     let mut tasks = vec![];
     for w in 0..WORKERS.min(total_chunks.max(1)) {
-        let (node, queue, report, failed, manifest, holders, dest) = (
-            node.clone(),
-            queue.clone(),
-            report.clone(),
-            failed.clone(),
-            manifest.clone(),
-            holders.clone(),
-            dest.clone(),
-        );
-        let id = id.to_string();
-        tasks.push(tokio::spawn(async move {
+        let mut wk = Worker {
+            node: node.clone(),
+            id: id.to_string(),
+            holders: holders.clone(),
+            manifest: manifest.clone(),
+            dest: dest.clone(),
+            report: report.clone(),
+            progress: progress.clone(),
+            no_batch: no_batch.clone(),
             // Spread the workers over the holders; on errors move on to the next one.
-            let mut hi = w % holders.len();
-            let mut conn: Option<(usize, Conn)> = None;
+            hi: w % holders.len(),
+            conn: None,
+        };
+        let (queue, failed) = (queue.clone(), failed.clone());
+        tasks.push(tokio::spawn(async move {
             loop {
-                let Some((fi, ci)) = queue.lock().unwrap().pop_front() else {
-                    return;
-                };
-                let f = &manifest.files[fi];
-                let mut done = false;
-                for _attempt in 0..holders.len() * 2 {
-                    if conn.as_ref().is_none_or(|(i, _)| *i != hi) {
-                        conn = connect(&node, &holders[hi]).await.ok().map(|c| (hi, c));
-                    }
-                    let got = match &mut conn {
-                        Some((_, c)) => {
-                            request(
-                                c,
-                                &Req::Chunk {
-                                    id: id.clone(),
-                                    file: fi,
-                                    index: ci,
-                                },
-                            )
-                            .await
-                        }
-                        None => Err(anyhow!("cannot connect")),
+                let job = {
+                    let mut q = queue.lock().unwrap();
+                    let Some(first) = q.pop_front() else {
+                        return;
                     };
-                    match got {
-                        Ok(Some(data)) if blake3::hash(&data).to_hex().as_str() == f.chunks[ci] => {
-                            let path = dest.join(&f.path);
-                            let off = ci as u64 * manifest.chunk_size;
-                            let len = data.len() as u64;
-                            let wrote = tokio::task::spawn_blocking(move || {
-                                std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .custom_flags(NOFOLLOW)
-                                    .open(path)?
-                                    .write_all_at(&data, off)
-                            })
-                            .await;
-                            if matches!(wrote, Ok(Ok(()))) {
-                                let mut r = report.lock().unwrap();
-                                r.bytes += len;
-                                *r.from.entry(holders[hi].name.clone()).or_default() += len;
-                                done = true;
-                                break;
+                    let mut job = vec![first];
+                    if wk.batches() && wk.small(first) {
+                        let mut bytes = wk.manifest.files[first.0].size;
+                        while job.len() < BATCH_FILES {
+                            match q.front() {
+                                Some(&n) if wk.small(n) && bytes + wk.manifest.files[n.0].size <= BATCH_BYTES => {
+                                    bytes += wk.manifest.files[n.0].size;
+                                    job.push(n);
+                                    q.pop_front();
+                                }
+                                _ => break,
                             }
                         }
-                        _ => {
-                            conn = None;
-                            hi = (hi + 1) % holders.len();
-                        }
                     }
-                }
-                if !done {
-                    *failed.lock().unwrap() = Some(format!("chunk {ci} of {} not available from any holder", f.path));
-                    return;
+                    job
+                };
+                // What a batch didn't bring (or all of it, from a server without batches):
+                // one by one, with the usual retries over the holders.
+                let rest = if job.len() > 1 { wk.batch(&job).await } else { job };
+                for (fi, ci) in rest {
+                    if !wk.single(fi, ci).await {
+                        *failed.lock().unwrap() = Some(format!(
+                            "chunk {ci} of {} not available from any holder",
+                            wk.manifest.files[fi].path
+                        ));
+                        return;
+                    }
                 }
             }
         }));
@@ -1549,6 +1896,16 @@ pub(crate) fn inside(root: &Path, rel: &str, created: &mut Vec<PathBuf>) -> Resu
 /// one can swap a part of the way for a link while it writes.
 #[cfg(unix)]
 pub(crate) fn safe_destination(dest: &Path, owner: Option<u32>) -> Result<()> {
+    // Without root (rootless install) the files are written with the user's own rights, as
+    // `cp` would: nothing to guard, and the user's own or a shared scratch directory is fine.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    safe_destination_as_root(dest, owner)
+}
+
+#[cfg(unix)]
+fn safe_destination_as_root(dest: &Path, owner: Option<u32>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let abs = if dest.is_absolute() {
         dest.to_path_buf()
@@ -1595,6 +1952,32 @@ pub(crate) fn gid_of(uid: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_keeps_order() {
+        let v = parallel(1000, |i| i * 2);
+        assert_eq!(v, (0..1000).map(|i| i * 2).collect::<Vec<_>>());
+        assert!(parallel(0, |i| i).is_empty());
+    }
+
+    /// Root never writes below a directory others can change; without root (rootless install)
+    /// fetch writes with the user's own rights, so the user's own or a shared directory is fine.
+    #[cfg(unix)]
+    #[test]
+    fn fetch_destinations() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("meshvpn-dest-{}", std::process::id()));
+        let open = base.join("scratch");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = safe_destination_as_root(&open.join("data"), None).unwrap_err();
+        assert!(err.to_string().contains("can be changed by others"), "{err}");
+        if unsafe { libc::geteuid() } != 0 {
+            safe_destination(&open.join("data"), None).unwrap();
+            safe_destination(&base.join("mine"), None).unwrap();
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     /// Records both ways with the keys as set; a wrong key is refused (where the kernel has TLS).
     #[cfg(target_os = "linux")]

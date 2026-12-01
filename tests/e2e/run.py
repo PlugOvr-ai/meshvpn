@@ -2102,6 +2102,54 @@ except ConnectionResetError: print(0)" """, ok=False)
 
 
 @test
+def test_fetch_speed(lab):
+    """Measurement (run by name): fetch over a LAN path - many small files (a .venv, a folder of
+    images) and a few large ones."""
+    net, (a, b) = mesh(lab, ["a", "b"])
+    # MESHVPN_E2E_OLD_SERVER=<binary>: the sharing node runs that (older) version.
+    old = os.environ.get("MESHVPN_E2E_OLD_SERVER")
+    if old:
+        a.stop()
+        run(["docker", "cp", old, f"{a.c}:/usr/local/bin/meshvpn"])
+        a.up()
+        wait(lambda: b.online("a"), "a back online", 60)
+    a.sh("""python3 - <<'PY'
+import os, random
+random.seed(1)
+for i in range(20000):          # source files, a .venv: 1-16 KB
+    d = f"/data/small/venv/pkg{i % 200}"
+    os.makedirs(d, exist_ok=True)
+    with open(f"{d}/m{i}.py", "wb") as f: f.write(os.urandom(random.randint(1000, 16000)))
+for i in range(2000):           # images: 200-400 KB
+    d = f"/data/small/img/{i % 20}"
+    os.makedirs(d, exist_ok=True)
+    with open(f"{d}/{i}.jpg", "wb") as f: f.write(os.urandom(random.randint(200000, 400000)))
+os.makedirs("/data/big", exist_ok=True)
+for i in range(4):
+    with open(f"/data/big/w{i}.bin", "wb") as f:
+        for _ in range(128): f.write(os.urandom(4 << 20))
+PY""", timeout=600)
+    for what in ("small", "big"):
+        want = sha(a, f"/data/{what}")
+        t = time.time()
+        oid = a.mvj(f"share /data/{what}", timeout=600)["id"]
+        print(f"SHARE {what}: {time.time() - t:.1f}s", flush=True)
+        wait(lambda oid=oid: any(o["id"] == oid for o in b.mvj("objects")), "b sees the object", 30)
+        b.sh("sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true", ok=False)
+        t = time.time()
+        r = b.mvj(f"fetch {oid} /srv", timeout=1200)
+        dt = time.time() - t
+        files = int(a.sh(f"find /data/{what} -type f | wc -l").strip())
+        print(f"FETCH {what}: {files} files, {r['bytes'] / 1e6:.0f} MB in {dt:.1f}s = "
+              f"{r['bytes'] / 1e6 / dt:.0f} MB/s, {files / dt:.0f} files/s", flush=True)
+        check(sha(b, f"/srv/{what}") == want, f"{what} fetched intact")
+        # Again: everything is there (what a resumed fetch checks first).
+        t = time.time()
+        r = b.mvj(f"fetch {oid} /srv", timeout=1200)
+        print(f"REFETCH {what}: {time.time() - t:.1f}s, {r['reused_bytes'] / 1e6:.0f} MB already there", flush=True)
+
+
+@test
 def test_net_env(lab):
     """LAN detection, matrix, and the training environment: LAN only if every pair shares one."""
     net = lab.network("net")
@@ -3479,7 +3527,7 @@ def main():
     FULL_RUN = a.desktop_full and os.path.abspath(a.desktop_full)
     MOBILE_DEMO = a.mobile_demo and os.path.abspath(a.mobile_demo)
     names = a.tests or [n for n in TESTS if (not n.startswith("desktop_full") or FULL_RUN)
-                        and (n not in ("mobile", "mobile_idle") or MOBILE_DEMO) and n != "mobile_idle"]
+                        and (n not in ("mobile", "mobile_idle") or MOBILE_DEMO) and n not in ("mobile_idle", "fetch_speed")]
     unknown = [n for n in names if n not in TESTS]
     if unknown:
         print(f"unknown tests: {unknown}; see --list")

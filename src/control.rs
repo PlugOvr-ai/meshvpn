@@ -169,6 +169,11 @@ pub enum Request {
         /// Give the files to this user (the one behind sudo).
         owner: Option<u32>,
     },
+    /// The fetches running on this node (JSON list).
+    FetchProgress {
+        #[serde(default)]
+        id: Option<String>,
+    },
     Unshare {
         id: String,
     },
@@ -608,6 +613,9 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin + Send>(node: Arc<Node>, strea
                 },
             }
         }
+        Ok(Request::FetchProgress { id }) => Response::Message {
+            text: node.shares.progress(id.as_deref()).to_string(),
+        },
         Ok(Request::Unshare { id }) => {
             if node.shares.remove(&id) {
                 node.objects_changed();

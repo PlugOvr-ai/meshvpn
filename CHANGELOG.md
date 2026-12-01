@@ -8,6 +8,25 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.19] - 2026-12-01
+
+### Changed
+- `meshvpn fetch` is much faster for folders of many small files (source trees, a `.venv`,
+  images): small files now go many to a request, 16 requests are in flight instead of 8, and the
+  sharing node no longer copies the object's whole file list for every file it serves. Measured
+  over a LAN path: 22,000 files of 1–400 KB went from about 300 to 4,500–14,000 files/s
+  (10 MB/s → 150–500 MB/s); large files stay at about 2 GB/s.
+  Nodes that share with an older version still work; requests to them go one by one as before.
+- `meshvpn share` hashes on all cores, and `fetch` creates the files and checks what is there
+  already (resuming) on all cores: twice as fast on a 20-core test machine, more on larger ones.
+- `meshvpn fetch` shows its progress: percent, bytes, speed and time left (a line kept up to date
+  on a terminal, otherwise one every 30 seconds).
+
+### Fixed
+- `meshvpn fetch` on a rootless install refused every destination you own ("can be changed by
+  others") and shared scratch directories like a world-writable `/mnt/tmp/...`. Without root,
+  fetch writes with your own rights, as `cp` would, so these checks only apply to a root daemon now.
+
 ## [0.34.18] - 2026-11-30
 
 ### Added
