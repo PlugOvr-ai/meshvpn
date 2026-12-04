@@ -8,7 +8,13 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
-## [0.34.20] - 2026-12-04
+## [0.34.21] - 2026-12-04
+
+(0.34.20 was not released: its build stopped at the packed desktop's browser being too old.)
+
+### Changed
+
+- The packed desktop comes with a newer Chromium (nixpkgs nixos-26.05 of 2026-12-02).
 
 ### Fixed
 

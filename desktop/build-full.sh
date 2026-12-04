@@ -10,7 +10,7 @@
 set -eu
 
 # The same revision gives the same desktop. Move it to get a newer browser.
-REV="${NIXPKGS_REV:-7dcdd87373d72e7a2173e4db02e20d3d7f495cfd}" # nixos-26.05
+REV="${NIXPKGS_REV:-02c2b5b48355961ddce5bb2b7d5dd1a56449ed65}" # nixos-26.05
 ARCH="$(uname -m)"
 OUT="${OUT:-/out}"
 mkdir -p /etc/nix "$OUT"
