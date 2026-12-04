@@ -474,13 +474,18 @@ pub fn ipv4_interfaces() -> Vec<(String, std::net::Ipv4Addr, u8)> {
     out
 }
 
+/// Running in WSL (Linux inside Windows).
+#[cfg(target_os = "linux")]
+pub fn wsl() -> bool {
+    std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+        || std::fs::read_to_string("/proc/version").is_ok_and(|v| v.to_lowercase().contains("microsoft"))
+}
+
 /// Running in WSL2 with its default NAT networking (not mirrored): the interface of the default
 /// route is Hyper-V's virtual one (MAC 00:15:5d:..). In mirrored mode it has the real adapter's.
 #[cfg(target_os = "linux")]
 pub fn wsl_nat() -> bool {
-    let wsl = std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-        || std::fs::read_to_string("/proc/version").is_ok_and(|v| v.to_lowercase().contains("microsoft"));
-    if !wsl {
+    if !wsl() {
         return false;
     }
     let Ok(routes) = std::fs::read_to_string("/proc/net/route") else {

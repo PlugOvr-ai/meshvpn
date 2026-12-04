@@ -8,6 +8,13 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.20] - 2026-12-04
+
+### Fixed
+
+- Remote desktop from the console in WSL with mirrored networking: the browser in Windows now
+  connects (it was refused because no Linux program is the other end of its connection).
+
 ## [0.34.19] - 2026-12-01
 
 ### Changed

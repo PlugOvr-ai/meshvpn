@@ -203,7 +203,13 @@ fn peer_is_us(port: u16, ours: u16) -> bool {
             let f: Vec<&str> = l.split_whitespace().collect();
             (f.len() > 7 && f[1] == local && f[2] == remote).then(|| f[7].parse::<u32>().ok())
         });
-        matches!(owner, Some(Some(uid)) if uid == me || uid == 0)
+        match owner {
+            Some(Some(uid)) => uid == me || uid == 0,
+            // In WSL a browser in Windows connects from outside Linux (mirrored networking): no
+            // Linux socket is its end. Other Linux users' programs always show in the table.
+            None => crate::sys::wsl(),
+            Some(None) => false,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
