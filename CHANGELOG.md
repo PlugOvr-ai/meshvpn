@@ -8,6 +8,14 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.22] - 2026-12-04
+
+### Fixed
+
+- The source archive of the packed desktop (`meshvpn-full-sources-*`) is complete again: in 0.34.21
+  the sources of 20 packages were missing, Chromium, PipeWire, libadwaita and parts of MATE among
+  them. The release build now stops when a package's sources aren't found.
+
 ## [0.34.21] - 2026-12-04
 
 (0.34.20 was not released: its build stopped at the packed desktop's browser being too old.)

@@ -74,12 +74,37 @@ def referring_files(keep, drop):
     return files
 
 
-def sources_of(paths):
+def producers(root):
+    """output path -> the derivation that builds it, for everything the evaluation of root made.
+    A path taken from the binary cache names the deriver the cache built it from, which can differ
+    from ours (a download's .drv differs, its result doesn't) and then isn't here."""
+    drv = sh("nix-store", "-q", "--deriver", root, ok=True).strip()
+    if not drv.endswith(".drv") or not os.path.exists(drv):
+        return {}
+    data = json.loads(sh("nix", "derivation", "show", "-r", drv))
+    data = data.get("derivations", data)
+    found = {}
+    for d, info in data.items():
+        d = d if d.startswith("/") else "/nix/store/" + d
+        FOD_CACHE.setdefault(d, info)
+        for o in info.get("outputs", {}).values():
+            path = o.get("path")
+            if path:
+                found[path if path.startswith("/") else "/nix/store/" + path] = d
+    return found
+
+
+def sources_of(paths, root):
     """path -> the fixed-output inputs (downloads: tarballs, patches, vendored dependencies) of its derivation."""
     out, unknown = {}, []
+    made = None
     for p in sorted(paths):
         drv = sh("nix-store", "-q", "--deriver", p, ok=True).strip()
         if not drv.endswith(".drv") or not os.path.exists(drv):
+            if made is None:
+                made = producers(root)
+            drv = made.get(p, "")
+        if not drv or not os.path.exists(drv):
             unknown.append(p)
             continue
         out[p] = fixed_inputs(drv, 3) or deep_inputs(drv)
@@ -206,7 +231,7 @@ def main():
     with open(os.path.join(out, "packages"), "w") as fh:
         fh.write("\n".join(sorted({name(p) for p in keep})) + "\n")
 
-    srcs, unknown = sources_of(keep)
+    srcs, unknown = sources_of(keep, root)
     report.append(f"no derivation known (generated from nixpkgs or unusual): {len(unknown)}: " + " ".join(map(name, unknown)))
     all_inputs = sorted(set().union(*srcs.values()))
     realised = {}
@@ -245,6 +270,8 @@ def main():
         bad.append(f"licence files not found for {len(no_licence)} of {len(srcs)} packages")
     if failed:
         bad.append("sources that could not be fetched")
+    if unknown:
+        bad.append("packages whose sources were not found (no derivation known)")
     if bad:
         report.append("ERROR:\n  " + "\n  ".join(bad))
     with open(os.path.join(out, "report"), "w") as fh:
