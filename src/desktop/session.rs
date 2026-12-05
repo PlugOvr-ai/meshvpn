@@ -306,6 +306,22 @@ fn find_user_desktop() {
     }
 }
 
+/// Who is viewing, for the bar on a shared screen: the mesh user and node meshvpn's SSH server
+/// let in, else the address SSH came from.
+fn viewer_name() -> String {
+    if let Some(who) = std::env::var("MESHVPN_SSH_FROM").ok().filter(|w| !w.is_empty()) {
+        return who;
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    match std::env::var("SSH_CLIENT")
+        .ok()
+        .and_then(|c| c.split(' ').next().map(str::to_string))
+    {
+        Some(ip) => format!("{user} from {ip}"),
+        None => format!("{user} on this machine"),
+    }
+}
+
 pub fn attach(want: &str) -> Result<()> {
     find_user_desktop();
     let notice = |text: &str| {
@@ -316,6 +332,8 @@ pub fn attach(want: &str) -> Result<()> {
     let stream = connect(want, &notice)?;
     // Plain copies both ways; the session speaks the protocol.
     let mut to_session = stream.try_clone()?;
+    let hello = serde_json::json!({ "who": viewer_name() });
+    to_session.write_all(&frame(C_HELLO, hello.to_string().as_bytes()))?;
     let mut from_session = stream;
     let up = std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
@@ -1228,6 +1246,11 @@ struct Client {
     local: bool,
     /// Gets the H.264 stream instead of tiles (it said it can decode it, and there's an encoder).
     video: bool,
+    /// Who is viewing (user@node from SSH), for the bar on a shared screen.
+    who: String,
+    /// Wants the sound, and can play Opus.
+    audio: bool,
+    opus: bool,
 }
 
 struct Managed {
@@ -1297,6 +1320,12 @@ struct Desk {
     oy: u16,
     /// For the next browser that comes (why the GPU isn't used).
     notice: Option<String>,
+    /// --screen: the bar telling the person there who is watching; view only, set there.
+    bar: Option<super::bar::Bar>,
+    view_only: bool,
+    last_raise: Instant,
+    /// --screen: the machine's sound, while a browser wants it.
+    audio: Option<super::audio::Capture>,
 }
 
 /// A monitor of the shared screen (RandR).
@@ -1448,6 +1477,10 @@ impl Desk {
             ox: 0,
             oy: 0,
             notice: None,
+            bar: None,
+            view_only: false,
+            last_raise: Instant::now(),
+            audio: None,
         };
         if shared {
             d.load_monitors();
@@ -1480,6 +1513,16 @@ impl Desk {
             }
             if self.video_out() {
                 busy = true;
+            }
+            if self.audio_out() {
+                busy = true;
+            }
+            if let Some(b) = &self.bar
+                && self.last_raise.elapsed() > Duration::from_secs(2)
+            {
+                // Above what opened since.
+                let _ = b.raise(&self.conn);
+                self.last_raise = Instant::now();
             }
             if self.dirty
                 && !self.clients.is_empty()
@@ -1577,6 +1620,9 @@ impl Desk {
                     inflight: 0,
                     local: false,
                     video: false,
+                    who: "someone".into(),
+                    audio: false,
+                    opus: false,
                 };
                 let mut hello = frame(S_INIT, &[self.w.to_le_bytes(), self.h.to_le_bytes()].concat());
                 hello.extend(self.windows_msg());
@@ -1589,11 +1635,13 @@ impl Desk {
                 if let Some(n) = self.notice.take() {
                     hello.extend(frame(S_NOTICE, n.as_bytes()));
                 }
+                hello.extend(self.state_msg());
                 if c.tx.try_send(hello).is_ok() {
                     if self.screen && self.clients.is_empty() {
                         self.tell_screen("Your screen is being shared through meshvpn desktop.");
                     }
                     self.clients.push(c);
+                    self.update_bar();
                 }
                 self.full = true;
                 self.dirty = true;
@@ -1610,9 +1658,15 @@ impl Desk {
                         &ChangeKeyboardControlAux::new().auto_repeat_mode(AutoRepeatMode::DEFAULT),
                     );
                 }
+                self.update_audio();
                 if self.screen && self.clients.is_empty() {
                     self.tell_screen("Your screen is no longer shared.");
+                    if let Some(b) = self.bar.take() {
+                        b.destroy(&self.conn);
+                    }
                     self.stop = true;
+                } else {
+                    self.update_bar();
                 }
             }
             Cmd::Msg(id, m) => {
@@ -1625,7 +1679,41 @@ impl Desk {
     }
 
     fn input(&mut self, from: u64, kind: u8, p: &[u8]) -> Result<()> {
+        // View only (set at the shared screen): nothing that acts on the machine.
+        if self.view_only
+            && matches!(
+                kind,
+                C_POINTER
+                    | C_WHEEL
+                    | C_KEY
+                    | C_RAWKEY
+                    | C_CLIPBOARD
+                    | C_ACTIVATE
+                    | C_CLOSE
+                    | C_LAUNCH
+                    | C_FILE_WRITE
+                    | C_FILE_OP
+            )
+        {
+            return Ok(());
+        }
         match kind {
+            C_HELLO => {
+                let v: serde_json::Value = serde_json::from_slice(p).unwrap_or_default();
+                if let (Some(who), Some(c)) = (v["who"].as_str(), self.clients.iter_mut().find(|c| c.id == from)) {
+                    c.who = who.chars().take(64).collect();
+                    info!("viewer: {}", c.who);
+                }
+                self.update_bar();
+            }
+            C_AUDIO => {
+                let v: serde_json::Value = serde_json::from_slice(p).unwrap_or_default();
+                if let Some(c) = self.clients.iter_mut().find(|c| c.id == from) {
+                    c.audio = self.screen && v["on"].as_bool().unwrap_or(false);
+                    c.opus = v["codecs"].as_array().is_some_and(|a| a.iter().any(|x| x == "opus"));
+                }
+                self.update_audio();
+            }
             C_ACK => {
                 if let Some(c) = self.clients.iter_mut().find(|c| c.id == from) {
                     c.inflight = c.inflight.saturating_sub(1);
@@ -2261,6 +2349,30 @@ impl Desk {
     fn event(&mut self, ev: Event) {
         let r: Result<()> = (|| {
             match ev {
+                Event::Expose(e) if self.bar.as_ref().is_some_and(|b| b.window() == e.window) => {
+                    if let Some(b) = &self.bar {
+                        b.draw(&self.conn)?;
+                    }
+                }
+                Event::ButtonPress(e) if self.bar.as_ref().is_some_and(|b| b.window() == e.event) => {
+                    match self.bar.as_ref().and_then(|b| b.click(e.event_x)) {
+                        Some(super::bar::Action::ToggleViewOnly) => self.set_view_only(!self.view_only),
+                        Some(super::bar::Action::Disconnect) => {
+                            info!("sharing ended at the screen");
+                            let msg = frame(S_NOTICE, b"The person at the screen ended the sharing.");
+                            self.broadcast(&msg);
+                            // Let the notice go out before the session ends.
+                            let until = Instant::now() + Duration::from_millis(500);
+                            while Instant::now() < until
+                                && self.clients.iter().any(|c| c.tx.capacity() < c.tx.max_capacity())
+                            {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            self.stop = true;
+                        }
+                        None => {}
+                    }
+                }
                 Event::DamageNotify(_) => self.dirty = true,
                 Event::MapRequest(e) => self.manage(e.window)?,
                 Event::ConfigureRequest(e) => self.configure_request(e)?,
@@ -2761,6 +2873,120 @@ impl Desk {
     }
 
     /// A notification on the shared screen itself, for whoever sits in front of it.
+    fn state_msg(&self) -> Vec<u8> {
+        let state = serde_json::json!({ "view_only": self.view_only, "audio": self.screen });
+        frame(S_STATE, state.to_string().as_bytes())
+    }
+
+    fn set_view_only(&mut self, on: bool) {
+        self.view_only = on;
+        info!("view only: {on}");
+        let text: &[u8] = if on {
+            b"The person at the screen made this view only."
+        } else {
+            b"The person at the screen allowed control again."
+        };
+        let mut msg = frame(S_NOTICE, text);
+        msg.extend(self.state_msg());
+        self.broadcast(&msg);
+        self.update_bar();
+    }
+
+    /// --screen: the bar shows who is watching now.
+    fn update_bar(&mut self) {
+        if !self.screen || self.clients.is_empty() {
+            return;
+        }
+        let who: Vec<String> = self.clients.iter().map(|c| c.who.clone()).collect();
+        let text = super::bar::describe(&who, self.view_only);
+        let setup_w = self.conn.setup().roots[0].width_in_pixels;
+        let at = self
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or(self.monitors.first())
+            .map(|m| (m.x as i16, m.y as i16, m.w))
+            .unwrap_or((0, 0, setup_w));
+        if self.bar.is_none() {
+            match super::bar::Bar::new(&self.conn, self.root) {
+                Ok(b) => self.bar = Some(b),
+                Err(e) => {
+                    warn!("the bar on the screen: {e:#}");
+                    return;
+                }
+            }
+        }
+        if let Some(b) = &mut self.bar
+            && let Err(e) = b.show(&self.conn, &text, self.view_only, at)
+        {
+            warn!("the bar on the screen: {e:#}");
+        }
+    }
+
+    /// Records the sound while a browser wants it, as one stream all of them can play.
+    fn update_audio(&mut self) {
+        let wanting: Vec<&Client> = self.clients.iter().filter(|c| c.audio).collect();
+        if wanting.is_empty() {
+            self.audio = None;
+            return;
+        }
+        let opus = wanting.iter().all(|c| c.opus);
+        // PCM plays everywhere; Opus only where all can decode it.
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.codec == super::audio::PCM || opus)
+        {
+            return;
+        }
+        self.audio = None;
+        match super::audio::start(opus) {
+            Ok(a) => {
+                info!("sound: {}", if a.codec == super::audio::OPUS { "Opus" } else { "PCM" });
+                self.audio = Some(a);
+            }
+            Err(e) => {
+                let msg = frame(S_NOTICE, format!("{e:#}").as_bytes());
+                for c in self.clients.iter_mut().filter(|c| c.audio) {
+                    c.audio = false;
+                    let _ = c.tx.try_send(msg.clone());
+                }
+            }
+        }
+    }
+
+    /// Sends the sound recorded since; false if there was none.
+    fn audio_out(&mut self) -> bool {
+        let Some(a) = &self.audio else { return false };
+        let mut any = false;
+        loop {
+            match a.rx.try_recv() {
+                Ok(data) => {
+                    any = true;
+                    let mut payload = Vec::with_capacity(data.len() + 1);
+                    payload.push(a.codec);
+                    payload.extend_from_slice(&data);
+                    let msg = frame(S_AUDIO, &payload);
+                    for c in self.clients.iter().filter(|c| c.audio) {
+                        let _ = c.tx.try_send(msg.clone());
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    warn!("sound recording ended");
+                    self.audio = None;
+                    let msg = frame(S_NOTICE, b"The sound recording stopped (no sound server running?).");
+                    for c in self.clients.iter_mut().filter(|c| c.audio) {
+                        c.audio = false;
+                        let _ = c.tx.try_send(msg.clone());
+                    }
+                    break;
+                }
+            }
+        }
+        any
+    }
+
     fn tell_screen(&self, text: &str) {
         if which("notify-send") {
             let _ = self.spawn(&format!("exec notify-send -a meshvpn meshvpn '{text}'"));

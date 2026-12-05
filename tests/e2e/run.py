@@ -2592,6 +2592,20 @@ def test_desktop_screen(lab):
     wait(lambda: box.sh("pgrep -f '[d]esktop session --session screen'", ok=False).returncode != 0,
          "sharing ends when the viewer leaves", 15)
     check(box.sh("pgrep -x xterm", ok=False).returncode == 0, "the screen's programs keep running")
+    # The person at the screen sees who watches, and makes it view only with the bar's button.
+    box.sh("export DISPLAY=:7 XAUTHORITY=/home/agent/.Xauthority-local; xrandr --delmonitor L; xrandr --delmonitor R", user="agent", ok=False)
+    box.sh(f"cd /tmp && ({env} meshvpn desktop box --no-browser --port 18089 > /tmp/desktop2.out 2>&1 &)")
+    out = wait(lambda: (lambda t: t if "#" in t else None)(box.sh("cat /tmp/desktop2.out", ok=False).stdout), "viewer link", 10)
+    token = out.split("#", 1)[1].split()[0]
+    log = "/tmp/meshvpn-desktop-*/screen/session.log"
+    box.sh(f"rm -f {log}")
+    p = box.sh(f"python3 /usr/local/bin/desktop_client.py 18089 {token} screen-view-only '{log}'", ok=False, timeout=120)
+    check(p.returncode == 0, f"view only: {p.stdout[-2000:]}{p.stderr[-1000:]}")
+    r = json.loads(p.stdout.strip().splitlines()[-1])
+    check(r["state"]["audio"] and r["view_only"]["view_only"], f"sound offered, view only set at the screen: {r}")
+    sl = box.sh(f"cat {log}", ok=False).stdout
+    check("agent on this machine is watching and controlling this screen" in sl and "(view only)" in sl, f"the bar names the viewer: {sl[-1500:]}")
+    check("not-typed" not in box.sh("cat /tmp/screen_typed", ok=False).stdout, "nothing typed while view only")
 
 
 @test

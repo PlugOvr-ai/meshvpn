@@ -15,6 +15,8 @@ pub const S_FILES: u8 = 9; // JSON {path, parent, entries: [{name, dir, size, mt
 pub const S_FILE_DATA: u8 = 10; // id u32, offset u64, total u64, bytes (a file being read)
 pub const S_FILE_DONE: u8 = 11; // JSON {id, ok, error}: end of a read error, upload or file operation
 pub const S_VIDEO: u8 = 13; // kind u8 (0 avcC setup, 1 key frame, 2 frame), w u16, h u16, H.264 (AVCC); C_ACK per decoded frame
+pub const S_STATE: u8 = 14; // JSON {view_only, audio}: view only (set at the screen), sound available
+pub const S_AUDIO: u8 = 15; // codec u8 (1 Opus packet, 2 PCM s16le 48 kHz stereo), data
 pub const S_MONITORS: u8 = 12; // JSON {monitors: [{name, primary, x, y, w, h}], view: index or null (all)}
 
 // browser -> session
@@ -36,6 +38,8 @@ pub const C_MONITOR: u8 = 115; // index u8 (255: all monitors), --screen only
 pub const C_CAPS: u8 = 118; // JSON {video: ["h264"]}: what this browser can decode
 pub const C_LOCAL: u8 = 116; // this viewer is on the machine's own screen: raw tiles, its size wins
 pub const C_RAWKEY: u8 = 117; // down u8, X key code u8 (the desk's keyboard layout is copied over)
+pub const C_HELLO: u8 = 121; // JSON {who}: who is viewing (sent by `desktop attach`, shown on a shared screen)
+pub const C_AUDIO: u8 = 122; // JSON {on, codecs: ["opus", "pcm"]}: sound wanted
 pub const C_STOP: u8 = 120; // end the session (closes all apps)
 
 pub const MAX_MESSAGE: usize = 32 << 20;

@@ -15,6 +15,7 @@
     padding: 3px 9px; font: inherit; cursor: pointer; white-space: nowrap; }
   #bar button:hover { border-color: var(--acc); }
   #title { color: var(--dim); margin-right: 6px; white-space: nowrap; }
+  #viewOnly { color: #f0b429; white-space: nowrap; }
   #mons { display: flex; gap: 2px; }
   #mons button.on { border-color: var(--acc); background: #34404d; }
   #tabs { display: flex; gap: 4px; overflow-x: auto; flex: 1; min-width: 0; }
@@ -82,11 +83,13 @@
 <div id="bar">
   <span id="dot" title="connection"></span>
   <span id="title">__TITLE__</span>
+  <span id="viewOnly" hidden title="The person at the screen made this view only">view only</span>
   <button id="appsBtn">Apps ▾</button>
   <button id="filesBtn" title="Files on the node: browse, view images, download, upload (drag files here)">Files</button>
   <div id="mons" hidden></div>
   <div id="tabs"></div>
   <button id="clipBtn" title="Clipboard">Clipboard</button>
+  <button id="soundBtn" hidden title="Sound of the machine">🔇</button>
   <button id="fullBtn" title="Fullscreen (keyboard shortcuts like Ctrl+W go to the desktop)">⛶</button>
   <button id="endBtn" title="End this desktop session (closes its applications)">⏻</button>
 </div>
@@ -132,9 +135,9 @@
   <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button id="dlgCancel">Cancel</button><button id="dlgOk">OK</button></div></div>
 <script>
 "use strict";
-const S_INIT=1,S_TILE=2,S_FRAME_END=3,S_WINDOWS=4,S_CLIPBOARD=5,S_CURSOR=6,S_APPS=7,S_NOTICE=8,S_FILES=9,S_FILE_DATA=10,S_FILE_DONE=11,S_MONITORS=12,S_VIDEO=13;
+const S_INIT=1,S_TILE=2,S_FRAME_END=3,S_WINDOWS=4,S_CLIPBOARD=5,S_CURSOR=6,S_APPS=7,S_NOTICE=8,S_FILES=9,S_FILE_DATA=10,S_FILE_DONE=11,S_MONITORS=12,S_VIDEO=13,S_STATE=14,S_AUDIO=15;
 const C_POINTER=101,C_WHEEL=102,C_KEY=103,C_CLIPBOARD=104,C_ACTIVATE=105,C_CLOSE=106,C_LAUNCH=107,C_ACK=108,C_REFRESH=109,C_RESIZE=110;
-const C_FILES=111,C_FILE_READ=112,C_FILE_WRITE=113,C_FILE_OP=114,C_MONITOR=115,C_CAPS=118,C_STOP=120;
+const C_FILES=111,C_FILE_READ=112,C_FILE_WRITE=113,C_FILE_OP=114,C_MONITOR=115,C_CAPS=118,C_STOP=120,C_AUDIO=122;
 const $ = id => document.getElementById(id);
 const canvas = $("screen"), ctx = canvas.getContext("2d"), area = $("area");
 // The link's token works once (it may show in the list of processes on this computer): it is
@@ -230,6 +233,8 @@ function handle(m) {
     case S_FILE_DONE: onFileDone(JSON.parse(dec.decode(p))); break;
     case S_MONITORS: monitors(JSON.parse(dec.decode(p))); break;
     case S_VIDEO: videoFrame(p); break;
+    case S_STATE: onState(JSON.parse(dec.decode(p))); break;
+    case S_AUDIO: audioFrame(p); break;
   }
 }
 
@@ -247,6 +252,81 @@ function tabs(list) {
     t.append(b);
   }
 }
+// The shared screen's state: view only (set by the person there), and whether it has sound.
+function onState(st) {
+  $("viewOnly").hidden = !st.view_only;
+  $("soundBtn").hidden = !st.audio;
+  if (st.audio) {
+    let want = true;
+    try { want = localStorage.getItem("meshvpn.sound") !== "off"; } catch (_) {}
+    setSound(want, false);
+  }
+}
+
+// Sound (--screen): Opus packets (WebCodecs) or PCM, played back to back a little ahead.
+let audioOn = false, actx = null, adec = null, aNext = 0, aTs = 0;
+async function opusOk() {
+  try {
+    return typeof AudioDecoder !== "undefined" &&
+      !!(await AudioDecoder.isConfigSupported({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 })).supported;
+  } catch (_) { return false; }
+}
+async function setSound(on, remember) {
+  audioOn = on;
+  $("soundBtn").textContent = on ? "🔊" : "🔇";
+  if (remember) { try { localStorage.setItem("meshvpn.sound", on ? "on" : "off"); } catch (_) {} }
+  if (on) {
+    if (!actx) { try { actx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" }); } catch (_) { actx = new AudioContext(); } }
+    actx.resume().catch(() => {});
+  } else if (adec) { try { adec.close(); } catch (_) {} adec = null; }
+  const codecs = (await opusOk()) ? ["opus", "pcm"] : ["pcm"];
+  send(C_AUDIO, enc.encode(JSON.stringify({ on, codecs })));
+}
+$("soundBtn").onclick = () => setSound(!audioOn, true);
+// Browsers start sound only after a click or key here.
+for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, () => { if (actx && actx.state !== "running" && audioOn) actx.resume().catch(() => {}); }, true);
+function playPcm(chs, frames) {
+  if (!actx || actx.state !== "running") return;
+  const now = actx.currentTime;
+  // Starting, or fallen behind or too far ahead: start again shortly.
+  if (aNext < now + 0.01 || aNext > now + 0.4) aNext = now + 0.06;
+  const b = actx.createBuffer(2, frames, 48000);
+  for (let c = 0; c < 2; c++) b.copyToChannel(chs[Math.min(c, chs.length - 1)], c);
+  const src = actx.createBufferSource();
+  src.buffer = b; src.connect(actx.destination); src.start(aNext);
+  aNext += frames / 48000;
+}
+function audioFrame(p) {
+  if (!audioOn || !actx) return;
+  const codec = p[0], data = p.subarray(1);
+  if (codec === 2) {
+    const n = data.length >> 2, dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const l = new Float32Array(n), r = new Float32Array(n);
+    for (let i = 0; i < n; i++) { l[i] = dv.getInt16(i * 4, true) / 32768; r[i] = dv.getInt16(i * 4 + 2, true) / 32768; }
+    playPcm([l, r], n);
+  } else if (codec === 1 && typeof AudioDecoder !== "undefined") {
+    if (!adec) {
+      adec = new AudioDecoder({
+        output: a => {
+          const n = a.numberOfFrames, chs = [];
+          for (let c = 0; c < a.numberOfChannels; c++) {
+            const f = new Float32Array(n);
+            a.copyTo(f, { planeIndex: c, format: "f32-planar" });
+            chs.push(f);
+          }
+          a.close();
+          playPcm(chs, n);
+        },
+        error: () => { adec = null; },
+      });
+      adec.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+      aTs = 0;
+    }
+    try { adec.decode(new EncodedAudioChunk({ type: "key", timestamp: aTs, data })); } catch (_) { adec = null; }
+    aTs += 20000;
+  }
+}
+
 // H.264 from the node's GPU encoder (NVENC, VA-API), decoded here (WebCodecs); without either
 // the picture comes as tiles. Off: localStorage meshvpn.video = "off".
 let vdec = null, vts = 0, vfails = 0;

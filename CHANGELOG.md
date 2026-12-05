@@ -8,6 +8,17 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.23] - 2026-12-05
+
+### Added
+
+- Sharing a machine's own screen (`meshvpn desktop <node> --screen`): a bar at the top of that
+  screen shows who is watching (user and node), with **View only** (the viewers can only watch:
+  no mouse, keys, clipboard, starting programs or file changes) and **Disconnect**. The viewers
+  see "view only" in their bar.
+- Sound of a shared screen in the browser (🔊 in the bar, on by default): what the machine plays,
+  as Opus through the system's ffmpeg, or as PCM through `parec` where ffmpeg can't.
+
 ## [0.34.22] - 2026-12-04
 
 ### Fixed

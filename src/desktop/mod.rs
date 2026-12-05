@@ -1,6 +1,10 @@
 //! `meshvpn desktop`: graphical desktops of mesh nodes in the browser - also in containers
 //! without any X server (a static Xvfb comes with meshvpn's desktop bundle).
 
+#[cfg(unix)]
+pub mod audio;
+#[cfg(unix)]
+pub mod bar;
 pub mod bundle;
 pub mod client;
 #[cfg(unix)]

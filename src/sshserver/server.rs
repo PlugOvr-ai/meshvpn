@@ -527,7 +527,9 @@ impl Conn {
         } else {
             chan.pty.take()
         };
-        let env = std::mem::take(&mut chan.env);
+        let mut env = std::mem::take(&mut chan.env);
+        // Who came in (user@node), for programs that show it (`desktop attach`).
+        env.push(("MESHVPN_SSH_FROM".into(), self.who.clone()));
         let conn_env = format!(
             "{} {} {} {}",
             self.peer.ip(),

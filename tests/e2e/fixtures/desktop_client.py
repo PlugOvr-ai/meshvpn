@@ -10,7 +10,8 @@ S_INIT, S_TILE, S_FRAME_END, S_WINDOWS, S_CLIPBOARD, S_CURSOR, S_APPS, S_NOTICE,
 C_POINTER, C_WHEEL, C_KEY, C_CLIPBOARD, C_ACTIVATE, C_CLOSE, C_LAUNCH, C_ACK, C_REFRESH, C_RESIZE = range(101, 111)
 C_FILES, C_FILE_READ, C_FILE_WRITE, C_FILE_OP, C_MONITOR = range(111, 116)
 C_CAPS = 118
-S_MONITORS, S_VIDEO = 12, 13
+S_MONITORS, S_VIDEO, S_STATE = 12, 13, 14
+C_AUDIO = 122
 
 
 class Viewer:
@@ -27,7 +28,7 @@ class Viewer:
         self.buf = b""
         self.size = None; self.windows = []; self.apps = None; self.clip = None; self.notices = []
         self.tiles = {1: 0, 2: 0}; self.frames = 0; self.cursor = False
-        self.listing = None; self.reads = {}; self.done = {}; self.monitors = None; self.video = []
+        self.listing = None; self.reads = {}; self.done = {}; self.monitors = None; self.video = []; self.state = None
 
     def send(self, kind, payload=b""):
         data = bytes([kind]) + struct.pack("<I", len(payload)) + payload
@@ -74,6 +75,7 @@ class Viewer:
             r = self.reads.setdefault(fid, {"data": bytearray(), "total": total})
             r["data"] += p[20:]
         elif kind == S_MONITORS: self.monitors = json.loads(p)
+        elif kind == S_STATE: self.state = json.loads(p)
         elif kind == S_VIDEO:
             self.video.append((p[0], struct.unpack("<HH", p[1:5]), bytes(p[5:12])))
             if p[0] != 0:
@@ -241,6 +243,34 @@ def screen(port, token):
     print(json.dumps(r))
 
 
+def screen_view_only(port, token, log):
+    """A shared screen: the bar's "View only" clicked (as the person there would), then typing
+    does nothing; sound asked for where there is none."""
+    v = Viewer(port, token)
+    v.send(C_RESIZE, struct.pack("<HH", 1000, 640))
+    v.until(lambda: v.size is not None and v.frames >= 1, "first frame", 60)
+    v.until(lambda: v.state is not None, "the screen's state")
+    r = {"state": v.state}
+    v.send(C_AUDIO, json.dumps({"on": True, "codecs": ["pcm"]}).encode())
+    v.until(lambda: any("no sound" in n for n in v.notices), "no sound here")
+    # Where the session put the bar's button (its log says).
+    import glob, re
+    place = lambda: [m for f in glob.glob(log) for m in re.findall(r"View only at (\d+),(\d+) ", open(f).read())]
+    v.until(lambda: place(), "the bar on the screen")
+    x, y = (int(n) + 6 for n in place()[-1])
+    v.send(C_POINTER, struct.pack("<HHB", x, y, 0))
+    v.send(C_POINTER, struct.pack("<HHB", x, y, 1))
+    v.send(C_POINTER, struct.pack("<HHB", x, y, 0))
+    v.until(lambda: v.state.get("view_only"), "view only")
+    v.send(C_POINTER, struct.pack("<HHB", 40, 40, 0))
+    for ch in "not-typed":
+        v.key(ord(ch), 1)
+    v.key(0xFF0D, 0)
+    v.settle(1.5)
+    r.update({"view_only": v.state, "notices": v.notices})
+    print(json.dumps(r))
+
+
 def own(port, token, word):
     """One user's own window: a titled xterm that writes what is typed to ~/typed."""
     v = Viewer(port, token)
@@ -356,6 +386,8 @@ def main():
         return keys(port, token, sys.argv[4])
     if len(sys.argv) > 4 and sys.argv[3] == "own":
         return own(port, token, sys.argv[4])
+    if len(sys.argv) > 3 and sys.argv[3] == "screen-view-only":
+        return screen_view_only(port, token, sys.argv[4])
     if len(sys.argv) > 3 and sys.argv[3] == "screen":
         return screen(port, token)
     if len(sys.argv) > 3 and sys.argv[3] == "full":
