@@ -329,7 +329,16 @@ function audioFrame(p) {
 
 // H.264 from the node's GPU encoder (NVENC, VA-API), decoded here (WebCodecs); without either
 // the picture comes as tiles. Off: localStorage meshvpn.video = "off".
-let vdec = null, vts = 0, vfails = 0;
+let vdec = null, vts = 0, vfails = 0, vtimer = 0;
+// Chrome on macOS may take the stream without an error and never show a frame: then once more
+// with its software decoder, and after that tiles.
+function videoFailed(why) {
+  console.warn("video:", why); window.videoError = String(why);
+  clearTimeout(vtimer); vtimer = 0;
+  if (vdec && vdec.state !== "closed") { try { vdec.close(); } catch (_) {} }
+  vdec = null;
+  if (++vfails < 2) videoOffer(); else send(C_CAPS, enc.encode(JSON.stringify({ video: [] })));
+}
 function videoOffer() {
   let off = false;
   try { off = localStorage.getItem("meshvpn.video") === "off"; } catch (_) {}
@@ -343,19 +352,27 @@ function videoFrame(p) {
     const hex = b => b.toString(16).padStart(2, "0");
     const codec = `avc1.${hex(data[1])}${hex(data[2])}${hex(data[3])}`;
     if (vdec && vdec.state !== "closed") vdec.close();
-    vdec = new VideoDecoder({
-      output: f => { drawQ = drawQ.then(() => { ctx.drawImage(f, 0, 0); f.close(); send(C_ACK); }); },
-      error: e => {
-        // Once more from a key frame; twice in a row: tiles instead.
-        console.warn("video:", e); window.videoError = String(e); vdec = null;
-        if (++vfails < 2) videoOffer(); else send(C_CAPS, enc.encode(JSON.stringify({ video: [] })));
+    clearTimeout(vtimer); vtimer = 0;
+    const d = new VideoDecoder({
+      output: f => {
+        clearTimeout(vtimer); vtimer = 0;
+        drawQ = drawQ.then(() => { ctx.drawImage(f, 0, 0); f.close(); send(C_ACK); });
       },
+      // Once more from a key frame; twice in a row: tiles instead.
+      error: e => { if (vdec === d) videoFailed(e); },
     });
-    vdec.configure({ codec, description: data.slice(), optimizeForLatency: true });
+    vdec = d;
+    const cfg = { codec, description: data.slice(), optimizeForLatency: true };
+    if (vfails > 0) cfg.hardwareAcceleration = "prefer-software";
+    vdec.configure(cfg);
     return;
   }
   if (!vdec || vdec.state !== "configured") { send(C_ACK); return; }
-  vdec.decode(new EncodedVideoChunk({ type: kind === 1 ? "key" : "delta", timestamp: (vts += 33333), data }));
+  // A key frame must come out as a picture soon.
+  if (kind === 1 && !vtimer) { const d = vdec; vtimer = setTimeout(() => { vtimer = 0; if (vdec === d) videoFailed("no picture from the decoder"); }, 4000); }
+  try {
+    vdec.decode(new EncodedVideoChunk({ type: kind === 1 ? "key" : "delta", timestamp: (vts += 33333), data }));
+  } catch (e) { videoFailed(e); }
 }
 
 // The machine's own screen with several monitors: one at a time, or all.

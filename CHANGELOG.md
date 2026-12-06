@@ -8,6 +8,14 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.24] - 2026-12-06
+
+### Fixed
+
+- Remote desktop in Chrome on macOS: when the browser takes the video without showing a picture
+  (a gray screen), the viewer tries once more with Chrome's software decoder and otherwise shows
+  the picture as tiles.
+
 ## [0.34.23] - 2026-12-05
 
 ### Added
