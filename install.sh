@@ -259,7 +259,8 @@ if [ -n "$ROOTLESS" ]; then
         *":$BIN_DIR:"*) ;;
         *)
             # zsh, the Mac's shell, doesn't read ~/.profile.
-            PROFILE="~/.profile"; [ "$OS" = Darwin ] && PROFILE="~/.zprofile"
+            # shellcheck disable=SC2088 # shown to the user as written
+            if [ "$OS" = Darwin ]; then PROFILE="~/.zprofile"; else PROFILE="~/.profile"; fi
             say "note: $BIN_DIR is not in your PATH - add it, e.g.: echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> $PROFILE" ;;
     esac
     # shellcheck disable=SC2086
