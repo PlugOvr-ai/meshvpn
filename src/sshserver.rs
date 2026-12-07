@@ -79,3 +79,35 @@ pub fn sshd_host_key() -> Option<String> {
     let mut parts = text.split_whitespace();
     Some(format!("{} {}", parts.next()?, parts.next()?))
 }
+
+/// The host key that the SSH server on this machine's port `port` presents (as `ssh-keyscan`
+/// asks for it): the one ssh clients will see, whatever the server is (OpenSSH with only some
+/// keys enabled, dropbear, a container). `None` if nothing answers like an SSH server.
+pub async fn probe_host_key(port: u16) -> Option<String> {
+    struct Grab(Arc<std::sync::Mutex<Option<String>>>);
+    impl russh::client::Handler for Grab {
+        type Error = russh::Error;
+        async fn check_server_key(&mut self, key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            *self.0.lock().unwrap() = key.public_key().to_openssh().ok();
+            // Only the key was wanted: no login.
+            Ok(false)
+        }
+    }
+    let got = Arc::new(std::sync::Mutex::new(None));
+    let cfg = Arc::new(russh::client::Config::default());
+    for addr in ["127.0.0.1", "::1"] {
+        let grab = Grab(got.clone());
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            russh::client::connect(cfg.clone(), (addr, port), grab),
+        )
+        .await;
+        let key = got.lock().unwrap().take();
+        if let Some(k) = key {
+            let mut parts = k.split_whitespace();
+            let line = format!("{} {}", parts.next()?, parts.next()?);
+            return crate::proto::valid_host_key(&line).then_some(line);
+        }
+    }
+    None
+}

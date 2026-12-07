@@ -47,6 +47,9 @@ pub struct Mapping {
     pub local: Ipv4Addr,
     /// The gateway's PCP/NAT-PMP port (5351).
     pub pcp_port: u16,
+    /// Where this node's PCP nonces come from: the same for every request of a mapping, so the
+    /// router renews it (same external port) and removes it, instead of opening another one.
+    pub pcp_seed: [u8; 32],
 }
 
 impl Mapping {
@@ -168,14 +171,43 @@ pub enum NoMapping {
     Failed(String),
 }
 
-/// Opens `ports` (protocol, internal port) on the router.
-pub async fn map(ports: &[(u8, u16)], skip_iface: &str) -> Result<Mapping, NoMapping> {
+/// The nonce of a PCP mapping (RFC 6887 11.1): a router knows a mapping by it, so it stays the
+/// same for renewals and the removal, also across restarts (`seed` is this node's).
+fn pcp_nonce(seed: &[u8; 32], local: Ipv4Addr, proto: u8, port: u16) -> [u8; 12] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"meshvpn pcp nonce");
+    h.update(seed);
+    h.update(local.octets());
+    h.update([proto]);
+    h.update(port.to_be_bytes());
+    h.finalize()[..12].try_into().unwrap()
+}
+
+/// Opens `ports` (protocol, internal port) on the router. `prev`, the mapping this node holds,
+/// asks for the same external ports again.
+pub async fn map(
+    ports: &[(u8, u16)],
+    skip_iface: &str,
+    seed: &[u8; 32],
+    prev: Option<&Mapping>,
+) -> Result<Mapping, NoMapping> {
     let gw = gateway(skip_iface).ok_or(NoMapping::NoGateway)?;
     let local = local_ip(gw).ok_or(NoMapping::NoGateway)?;
     if is_public(local) {
         return Err(NoMapping::NotNeeded);
     }
-    let pcp_err = match pcp_map_all(SocketAddrV4::new(gw, PCP_PORT), local, ports, LIFETIME).await {
+    let prev = prev.filter(|m| m.gateway == gw && m.local == local);
+    let wanted: Vec<(u8, u16, u16)> = ports
+        .iter()
+        .map(|&(proto, port)| {
+            let ext = prev
+                .and_then(|m| m.ports.iter().find(|p| p.0 == proto && p.1 == port))
+                .map_or(port, |p| p.2);
+            (proto, port, ext)
+        })
+        .collect();
+    let pcp_err = match pcp_map_all(SocketAddrV4::new(gw, PCP_PORT), local, &wanted, LIFETIME, seed).await {
         Ok(mut m) => {
             m.gateway = gw;
             return Ok(m);
@@ -183,7 +215,7 @@ pub async fn map(ports: &[(u8, u16)], skip_iface: &str) -> Result<Mapping, NoMap
         Err(e) => e,
     };
     match upnp_map_all(gw, local, ports, LIFETIME).await {
-        Ok(m) => Ok(m),
+        Ok(m) => Ok(Mapping { pcp_seed: *seed, ..m }),
         Err(e) => Err(NoMapping::Failed(clean(&format!(
             "UPnP: {e:#}; PCP/NAT-PMP: {pcp_err:#}"
         )))),
@@ -211,8 +243,8 @@ pub async fn unmap(m: &Mapping) {
                 for (proto, internal, _) in &m.ports {
                     // Lifetime 0 deletes; one try each, no need to wait for the answer.
                     let req: Vec<u8> = if m.method == "PCP" {
-                        let nonce: [u8; 12] = crate::keys::random32()[..12].try_into().unwrap();
-                        pcp_request(m.local, &nonce, *proto, *internal, 0).to_vec()
+                        let nonce = pcp_nonce(&m.pcp_seed, m.local, *proto, *internal);
+                        pcp_request(m.local, &nonce, *proto, *internal, 0, 0).to_vec()
                     } else {
                         natpmp_request(*proto, *internal, 0).to_vec()
                     };
@@ -231,7 +263,14 @@ pub async fn unmap(m: &Mapping) {
 
 // ----------------------------------------------------------------------------- PCP / NAT-PMP
 
-async fn pcp_map_all(gw: SocketAddrV4, local: Ipv4Addr, ports: &[(u8, u16)], lifetime: u32) -> Result<Mapping> {
+/// `ports`: (protocol, internal port, external port to ask for).
+async fn pcp_map_all(
+    gw: SocketAddrV4,
+    local: Ipv4Addr,
+    ports: &[(u8, u16, u16)],
+    lifetime: u32,
+    seed: &[u8; 32],
+) -> Result<Mapping> {
     let sock = UdpSocket::bind((local, 0)).await?;
     sock.connect(gw).await?;
     let mut out = Mapping {
@@ -243,11 +282,13 @@ async fn pcp_map_all(gw: SocketAddrV4, local: Ipv4Addr, ports: &[(u8, u16)], lif
         upnp: None,
         local,
         pcp_port: gw.port(),
+        pcp_seed: *seed,
     };
     let mut natpmp = false;
-    for &(proto, port) in ports {
+    for &(proto, port, suggest) in ports {
         if !natpmp {
-            match pcp_map(&sock, local, proto, port, lifetime).await? {
+            let nonce = pcp_nonce(seed, local, proto, port);
+            match pcp_map(&sock, local, &nonce, proto, port, suggest, lifetime).await? {
                 PcpReply::Mapped {
                     external,
                     port: ext,
@@ -308,7 +349,7 @@ fn mapped_v4(ip: Ipv4Addr) -> [u8; 16] {
 }
 
 /// A PCP MAP request (RFC 6887 11.1): header (24) + MAP opcode (36).
-fn pcp_request(local: Ipv4Addr, nonce: &[u8; 12], proto: u8, port: u16, lifetime: u32) -> [u8; 60] {
+fn pcp_request(local: Ipv4Addr, nonce: &[u8; 12], proto: u8, port: u16, suggest: u16, lifetime: u32) -> [u8; 60] {
     let mut r = [0u8; 60];
     r[0] = 2; // version
     r[1] = 1; // MAP, request
@@ -317,7 +358,7 @@ fn pcp_request(local: Ipv4Addr, nonce: &[u8; 12], proto: u8, port: u16, lifetime
     r[24..36].copy_from_slice(nonce);
     r[36] = proto;
     r[40..42].copy_from_slice(&port.to_be_bytes());
-    r[42..44].copy_from_slice(&port.to_be_bytes()); // suggested external port: the same
+    r[42..44].copy_from_slice(&suggest.to_be_bytes()); // suggested external port
     r[44..60].copy_from_slice(&mapped_v4(Ipv4Addr::UNSPECIFIED));
     r
 }
@@ -360,14 +401,21 @@ fn pcp_result(code: u8) -> &'static str {
     }
 }
 
-async fn pcp_map(sock: &UdpSocket, local: Ipv4Addr, proto: u8, port: u16, lifetime: u32) -> Result<PcpReply> {
-    let nonce: [u8; 12] = crate::keys::random32()[..12].try_into().unwrap();
-    let req = pcp_request(local, &nonce, proto, port, lifetime);
+async fn pcp_map(
+    sock: &UdpSocket,
+    local: Ipv4Addr,
+    nonce: &[u8; 12],
+    proto: u8,
+    port: u16,
+    suggest: u16,
+    lifetime: u32,
+) -> Result<PcpReply> {
+    let req = pcp_request(local, nonce, proto, port, suggest, lifetime);
     let d = exchange(sock, &req, |d| {
-        (d.len() >= 4 && d[0] == 0) || (d.len() >= 60 && d[0] == 2 && d[1] == 0x81 && d[24..36] == nonce)
+        (d.len() >= 4 && d[0] == 0) || (d.len() >= 60 && d[0] == 2 && d[1] == 0x81 && d[24..36] == *nonce)
     })
     .await?;
-    pcp_parse(&d, &nonce, proto, port)
+    pcp_parse(&d, nonce, proto, port)
 }
 
 /// NAT-PMP mapping request (RFC 6886 3.3): op 1 UDP, 2 TCP.
@@ -623,6 +671,7 @@ async fn upnp_map_all(gw: Ipv4Addr, local: Ipv4Addr, ports: &[(u8, u16)], lifeti
         upnp: Some((service.clone(), url.clone())),
         local,
         pcp_port: PCP_PORT,
+        pcp_seed: [0; 32],
     };
     for &(proto, port) in ports {
         // The same port outside first; another one if a different device has it.
@@ -699,7 +748,7 @@ mod tests {
     fn pcp_round_trip() {
         let local = Ipv4Addr::new(192, 168, 178, 20);
         let nonce = [7u8; 12];
-        let req = pcp_request(local, &nonce, TCP, 7870, 3600);
+        let req = pcp_request(local, &nonce, TCP, 7870, 7870, 3600);
         assert_eq!(&req[..2], &[2, 1]);
         // The server's answer: the request with the response bit, result 0 and the mapping.
         let mut ans = req;
@@ -743,6 +792,69 @@ mod tests {
         assert!(natpmp_parse(&ans, TCP, 7870).is_err());
     }
 
+    /// A PCP router that, like a FritzBox, knows a mapping by its nonce: a request with another
+    /// nonce gets a new external port. Renewals and restarts keep the port; the removal is
+    /// for the mapping it holds.
+    #[tokio::test]
+    async fn pcp_keeps_the_port_against_a_fake_router() {
+        let gw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = match gw.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let del = deleted.clone();
+        tokio::spawn(async move {
+            let mut known: Vec<([u8; 12], u16)> = vec![];
+            let mut next = 57000u16;
+            let mut buf = [0u8; 1100];
+            loop {
+                let (n, from) = gw.recv_from(&mut buf).await.unwrap();
+                let d = buf[..n].to_vec();
+                let nonce: [u8; 12] = d[24..36].try_into().unwrap();
+                let lifetime = u32::from_be_bytes(d[4..8].try_into().unwrap());
+                let ext = match known.iter().find(|(k, _)| *k == nonce) {
+                    Some((_, p)) => *p,
+                    None => {
+                        next += 1;
+                        known.push((nonce, next));
+                        next
+                    }
+                };
+                if lifetime == 0 {
+                    known.retain(|(k, _)| *k != nonce);
+                    del.lock().unwrap().push(ext);
+                    continue;
+                }
+                let mut a = d.clone();
+                a[1] = 0x81;
+                a[3] = 0;
+                a[42..44].copy_from_slice(&ext.to_be_bytes());
+                a[44..60].copy_from_slice(&mapped_v4(Ipv4Addr::new(93, 131, 143, 112)));
+                gw.send_to(&a, from).await.unwrap();
+            }
+        });
+        let ports = [(TCP, 7870, 7870), (UDP, 7870, 7870)];
+        let m = pcp_map_all(addr, Ipv4Addr::LOCALHOST, &ports, 3600, &[1; 32])
+            .await
+            .unwrap();
+        assert_eq!(m.ports, vec![(TCP, 7870, 57001), (UDP, 7870, 57002)]);
+        // Renewed, and after a restart (the same seed): the same ports.
+        let again = pcp_map_all(addr, Ipv4Addr::LOCALHOST, &ports, 3600, &[1; 32])
+            .await
+            .unwrap();
+        assert_eq!(again.ports, m.ports);
+        // Removed: the router frees exactly these.
+        unmap(&m).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*deleted.lock().unwrap(), vec![57001, 57002]);
+        // Another node on the machine (another seed) gets its own.
+        let other = pcp_map_all(addr, Ipv4Addr::LOCALHOST, &ports, 3600, &[2; 32])
+            .await
+            .unwrap();
+        assert_eq!(other.ports, vec![(TCP, 7870, 57003), (UDP, 7870, 57004)]);
+    }
+
     /// A NAT-PMP-only gateway on localhost: the PCP request falls back to NAT-PMP.
     #[tokio::test]
     async fn natpmp_fallback_against_a_fake_gateway() {
@@ -774,9 +886,15 @@ mod tests {
                 gw.send_to(&ans, from).await.unwrap();
             }
         });
-        let m = pcp_map_all(addr, Ipv4Addr::LOCALHOST, &[(TCP, 7870), (UDP, 7870)], 3600)
-            .await
-            .unwrap();
+        let m = pcp_map_all(
+            addr,
+            Ipv4Addr::LOCALHOST,
+            &[(TCP, 7870, 7870), (UDP, 7870, 7870)],
+            3600,
+            &[1; 32],
+        )
+        .await
+        .unwrap();
         assert_eq!(m.method, "NAT-PMP");
         assert_eq!(m.external, Ipv4Addr::new(2, 243, 3, 46));
         assert_eq!(m.ports, vec![(TCP, 7870, 7870), (UDP, 7870, 7870)]);

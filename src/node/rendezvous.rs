@@ -382,6 +382,34 @@ impl Node {
                         .then(|| (r.info.id, last.map_or(0, |t| t.elapsed().as_secs())))
                 })
                 .collect();
+            // A node that knows no one yet (just joined, with an invite whose addresses don't
+            // answer) looks up whom it does know by id: the admins and the inviting node.
+            if !self.is_app() || alone {
+                let roster = st.roster.as_ref().map(|(_, r)| r.admins.as_slice()).unwrap_or_default();
+                let mut wanted: Vec<NodeId> = vec![];
+                for id in self
+                    .cfg
+                    .trusted_admins
+                    .iter()
+                    .chain(roster)
+                    .chain(self.cfg.join.as_ref().map(|h| &h.node))
+                {
+                    if *id != self.ident.id
+                        && !wanted.contains(id)
+                        && !st.records.contains_key(id)
+                        && !st.banned.contains_key(id)
+                        && !st.links.contains_key(id)
+                    {
+                        wanted.push(*id);
+                    }
+                }
+                for id in wanted {
+                    let last = st.rendezvous.looked_up.get(&id);
+                    if last.is_none_or(|t| t.elapsed() >= LOOKUP_ALONE) {
+                        due.push((id, last.map_or(u64::MAX, |t| t.elapsed().as_secs())));
+                    }
+                }
+            }
             // Longest not looked up first.
             due.sort_by_key(|(_, waited)| std::cmp::Reverse(*waited));
             let room = LOOKUPS_PER_ROUND.saturating_sub(st.rendezvous.running);

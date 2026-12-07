@@ -399,6 +399,9 @@ struct State {
     route_first_changed: Option<std::time::SystemTime>,
     /// Host key of whatever answers SSH here (published in our record).
     my_ssh_host_key: Option<String>,
+    /// The host key the SSH server on port 22 here presented when last asked, and when.
+    sshd_probe: Option<(Instant, Option<String>)>,
+    sshd_probing: bool,
     update_available: Option<String>,
     /// Why the last automatic update didn't happen (GitHub out of reach, a proxy that wants a
     /// login), for status.
@@ -2190,7 +2193,7 @@ impl Node {
     }
 
     /// Who answers port 22 here, published with our record (host key) - checked regularly.
-    fn ssh_check(&self) {
+    fn ssh_check(self: &Arc<Self>) {
         // Decided under the lock: a check that started before the listener came up must not
         // overwrite the result of one that started after.
         let mut st = self.state.lock().unwrap();
@@ -2202,8 +2205,36 @@ impl Node {
         let key = if builtin {
             Some(crate::sshserver::host_key_line(&self.ident))
         } else if crate::userspace::listening_locally(22) {
-            crate::sshserver::sshd_host_key()
+            // Asked again every 10 minutes (it may get new keys): the key it really presents.
+            // Until the first answer, the ed25519 key from /etc/ssh.
+            let due = st
+                .sshd_probe
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(600));
+            if due && !st.sshd_probing {
+                st.sshd_probing = true;
+                {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let key = crate::sshserver::probe_host_key(22).await;
+                        {
+                            let mut st = me.state.lock().unwrap();
+                            if key.is_none() {
+                                debug!("ssh: the server on port 22 presented no host key");
+                            }
+                            st.sshd_probe = Some((Instant::now(), key));
+                            st.sshd_probing = false;
+                        }
+                        me.ssh_check();
+                    });
+                }
+            }
+            match &st.sshd_probe {
+                Some((_, Some(k))) => Some(k.clone()),
+                _ => crate::sshserver::sshd_host_key(),
+            }
         } else {
+            st.sshd_probe = None;
             None
         };
         if st.my_ssh_host_key != key {
@@ -4467,8 +4498,17 @@ impl Node {
             ports.push((crate::portmap::UDP, p));
         }
         let mut last: Option<String> = None;
+        // The same for every start of this node: the router keeps its mappings by it.
+        let seed: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"meshvpn port mapping");
+            h.update(self.ident.noise_secret);
+            h.finalize().into()
+        };
         loop {
-            let res = crate::portmap::map(&ports, &self.cfg.interface).await;
+            let prev = self.state.lock().unwrap().port_mapping.clone();
+            let res = crate::portmap::map(&ports, &self.cfg.interface, &seed, prev.as_ref()).await;
             let (mapping, note, wait) = match res {
                 Ok(m) => {
                     let note = if m.public() {
@@ -4565,6 +4605,22 @@ impl Node {
             .chain(st.newcomer_hints.keys().filter(|a| dialable(a)))
             .cloned()
             .collect();
+        // Nodes found through the rendezvous that this one has no record of yet (the admins or
+        // the inviting node, looked up by a node that knows no one): dialed like bootstrap
+        // addresses, their entries are sealed with the network key.
+        let unrecorded: Vec<String> = st
+            .dht_hints
+            .iter()
+            .filter(|(id, _)| !st.records.contains_key(id) && !st.links.contains_key(id))
+            .flat_map(|(_, (eps, _))| eps.iter().filter(|e| dialable(e)).take(DIAL_PER_NODE))
+            .cloned()
+            .collect();
+        let boots: Vec<String> = boots.into_iter().chain(unrecorded).fold(vec![], |mut v, a| {
+            if !v.contains(&a) {
+                v.push(a);
+            }
+            v
+        });
         let known: HashSet<&String> = st.records.values().flat_map(|r| &r.info.endpoints).collect();
         for addr in boots {
             let key = format!("boot:{addr}");

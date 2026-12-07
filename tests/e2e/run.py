@@ -1279,6 +1279,41 @@ def test_newcomer_nostr(lab):
 
 
 @test
+def test_newcomer_finds_admin(lab):
+    """A node joins with an invite whose address is out of date (the admin moved since), and
+    nothing can reach the new node: it looks up the admin it knows from the invite through a
+    Nostr relay and connects to its new address."""
+    net = lab.network("pub", subnet="198.51.107.0/24")
+    relay, url = nostr_relay(lab, [net])
+    hub = lab.node("hub", [net], ip="198.51.107.10")
+    b = lab.node("b", [net], ip="198.51.107.20")
+    env = f"MESHVPN_TEST_NOSTR_RELAYS={url}"
+    hub.mv("init --name hub")
+    hub.up(env)
+    inv = invite(hub, "--expires 1h")
+    # The admin gets a new address from its provider before b uses the invite.
+    hub.stop()
+    run(["docker", "network", "disconnect", net, hub.c])
+    run(["docker", "network", "connect", "--ip", "198.51.107.30", net, hub.c])
+    hub.up(env)
+    wait(lambda: "published 198.51.107.30:7870" in (hub.status().get("rendezvous") or ""),
+         "hub's new entry at the relay", timeout=120, interval=2)
+    # Nothing comes in to b.
+    b.sh("""
+        iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -A INPUT -i lo -j ACCEPT
+        iptables -A INPUT -p tcp --dport 7870 -j DROP
+        iptables -A INPUT -p udp --dport 7870 -j DROP
+    """)
+    b.mv(f"join {inv} --name b")
+    b.up(env)
+    wait(lambda: hub.online("b") and b.online("hub"), "b found the admin at its new address",
+         timeout=240, interval=3)
+    check("198.51.107.30" in (b.peer("hub") or {}).get("path", ""), f"path: {b.peer('hub')}")
+    check(ping(b, "hub.mesh", 3), "traffic between them")
+
+
+@test
 def test_punch_ipv6(lab):
     """Two nodes behind stateful IPv6 firewalls (home router, mobile network), no node anyone can
     connect to, no port forward: they connect by hole punching over IPv6 (UDP and TCP)."""
@@ -1400,6 +1435,27 @@ def test_userspace(lab):
     time.sleep(1)
     hub.sh("nc -N box.mesh 5000 < /tmp/d")
     wait(lambda: box.sh("cat /tmp/in", ok=False).stdout.strip() == want, "20 MB intact into the box", 30)
+
+
+@test
+def test_ssh_host_key_probe(lab):
+    """An sshd with only an ECDSA host key (HostKey lines, as on some boards): the mesh's known_hosts
+    has the key it really presents, so ssh with strict checking gets in."""
+    net, (server, laptop) = mesh(lab, ["server", "laptop"])
+    server.sh("ssh-keygen -A; printf 'HostKey /etc/ssh/ssh_host_ecdsa_key\\n' > /etc/ssh/sshd_config.d/00-hostkey.conf; "
+              "pkill -HUP -o -x sshd; true")
+    server.stop()
+    server.up()
+    ecdsa = server.sh("cut -d' ' -f2 /etc/ssh/ssh_host_ecdsa_key.pub").strip()
+    wait(lambda: ecdsa in laptop.sh("cat /var/lib/meshvpn/known_hosts", ok=False).stdout,
+         "the laptop's known_hosts has the server's ECDSA key", 90)
+    laptop.sh("useradd -m -s /bin/bash alice; su alice -c 'ssh-keygen -q -t ed25519 -N \"\" -f ~/.ssh/id_ed25519'")
+    server.sh("useradd -m -s /bin/bash bob")
+    server.mv("ssh allow alice@laptop --as bob")
+    wait(lambda: "alice@laptop" in server.mv("ssh-authorized-keys bob"), "server learns alice's key", 60)
+    o = "-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5"
+    p = laptop.sh(f"su alice -c 'ssh {o} bob@server.mesh whoami'", ok=False)
+    check(p.stdout.strip() == "bob", f"strict host key checking should pass: {p.stderr}")
 
 
 @test

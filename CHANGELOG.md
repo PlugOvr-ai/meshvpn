@@ -8,6 +8,32 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.25] - 2026-12-07
+
+### Added
+
+- Rootless install on macOS: without admin rights, meshvpn installs for your user alone (binary in
+  `~/.local/bin`, userspace mode) and runs as a launch agent that starts when you log in. The
+  installer does this by itself for Mac users who aren't admins.
+
+### Fixed
+
+- `meshvpn install` emptied its own binary when started from `~/.local/bin` through a symlinked
+  path (on macOS, a home below `/tmp`).
+- `meshvpn up` for a network whose meshvpn already runs ends with a message instead of a second
+  daemon.
+- A freshly joined node whose invite address doesn't answer (the admin moved, or sits behind a
+  firewall) and that nothing can reach finds the admins and the inviting node through the
+  rendezvous (Nostr, DHT) and connects to their current addresses. Before, it waited until a
+  member could connect to it.
+- Port mapping over PCP (e.g. a FritzBox) keeps its external port: renewals every half hour and
+  restarts asked the router with a new nonce, so it opened another port each time (and the
+  published address changed), and stopping meshvpn didn't remove the old ones. Leftovers from
+  before expire on the router within an hour.
+- ssh to a node whose SSH server presents another host key than `/etc/ssh/ssh_host_ed25519_key`
+  (e.g. only ECDSA keys enabled, dropbear, a container on port 22) failed with "REMOTE HOST
+  IDENTIFICATION HAS CHANGED": meshvpn now publishes the key the server really presents.
+
 ## [0.34.24] - 2026-12-06
 
 ### Fixed

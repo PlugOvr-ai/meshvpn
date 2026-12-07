@@ -132,6 +132,18 @@ pub fn sysctl_u64(name: &str) -> u64 {
 }
 
 /// Root (Unix) or an elevated administrator (Windows).
+/// This process's user id (0 on Windows).
+pub fn uid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::getuid() }
+    }
+    #[cfg(windows)]
+    {
+        0
+    }
+}
+
 pub fn is_root() -> bool {
     #[cfg(unix)]
     {

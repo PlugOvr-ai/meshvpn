@@ -65,7 +65,8 @@ questions (`meshvpn leave`) and `ssh`'s password prompt never show up there, and
 | `ssh`, `exec`, `cp` with other nodes | ✓ | ✓ | ✓ ¹ |
 | `launch`, GPUs, `share` / `fetch` | ✓ | ✓ ¹ | ✓ ¹ |
 | Browser desktop of other nodes (`meshvpn desktop <node>`) | ✓ | ✓ ¹ | ✓ ¹ |
-| Desktop sessions *on* this machine, exit nodes, terminal console, rootless install | ✓ | – | – |
+| Rootless install (no admin rights) | ✓ | ✓ | – |
+| Desktop sessions *on* this machine, exit nodes, terminal console | ✓ | – | – |
 
 ¹ Built and type-checked for the platform; the first rows are tested on real Macs and Windows machines in CI, these
 not yet end to end.
@@ -359,7 +360,7 @@ If you can change how the container is started, `--cap-add=NET_ADMIN --device=/d
 ## Without root (rootless install)
 
 No sudo on the machine? Install meshvpn for your user only (this is also what happens automatically when `sudo` is
-missing):
+missing, and on a Mac for users who aren't admins):
 
 ```sh
 curl -fsSL https://github.com/PlugOvr-ai/meshvpn/releases/latest/download/install.sh | sh -s -- --user join mesh1-...
@@ -369,7 +370,8 @@ This puts the binary in `~/.local/bin`, the configuration in `~/.config/meshvpn`
 marked `Host *.mesh` block in `~/.ssh/config`). It runs in userspace mode (above), so the same applies: other nodes
 reach your services, you reach the mesh through `ssh user@node.mesh` or the SOCKS proxy. `meshvpn install` starts it as a
 **systemd user service** (to keep it running when you are logged out an admin can run `sudo loginctl enable-linger
-<user>`), or, where there is no systemd (containers), in the background with a `@reboot` crontab entry. `meshvpn status`,
+<user>`), on a Mac as a **launch agent** (`~/Library/LaunchAgents`: it starts when you log in), or, where there is no
+systemd (containers), in the background with a `@reboot` crontab entry. `meshvpn status`,
 `rename`, `tag`, `share`, `invite`, `ssh allow`, `update` and `uninstall` work without sudo.
 Password-less logins *into* the machine go to meshvpn's built-in SSH server (below), as your own user only. What a
 rootless install can't do: write `/etc/hosts` (names work through ssh and the proxy only). Only one rootless install per

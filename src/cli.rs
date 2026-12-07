@@ -1277,6 +1277,12 @@ fn real_main(cli: Cli) -> Result<i32> {
         }
         Cmd::Up { log_file } => {
             let cfg = Config::load(&dir)?;
+            // A second start (macOS: the login's launch agent while the one started over ssh
+            // runs) leaves the running one alone and ends without an error.
+            if control::is_running(&dir) {
+                println!("meshvpn already runs for {} - not starting it twice.", dir.display());
+                return Ok(0);
+            }
             init_logging(log_file.as_deref())?;
             tokio::runtime::Runtime::new()?.block_on(node::run(dir, cfg))?;
         }
@@ -3154,7 +3160,14 @@ fn restart(dir: &Path) -> Result<()> {
         // No service manager: what `install` does, it does again (stop, start in the background).
         return install(dir);
     }
-    if config::rootless() {
+    if config::rootless() && cfg!(target_os = "macos") {
+        match agent_loaded(dir).first() {
+            Some(t) => {
+                launchctl(&["kickstart", "-k", t])?;
+            }
+            None => return install(dir),
+        }
+    } else if config::rootless() {
         if !user_unit_path(dir).is_ok_and(|u| u.exists()) {
             return install(dir); // started from cron at boot, in the background now
         }
@@ -3185,7 +3198,9 @@ fn restart(dir: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    let logs = if config::rootless() {
+    let logs = if config::rootless() && cfg!(target_os = "macos") {
+        format!("tail {}", dir.join("meshvpn.log").display())
+    } else if config::rootless() {
         format!("journalctl --user -u {svc} -n 20")
     } else if cfg!(windows) {
         dir.join("meshvpn.log").display().to_string()
@@ -3200,6 +3215,9 @@ fn restart(dir: &Path) -> Result<()> {
 /// Is a boot service (systemd unit, launch daemon, scheduled task, rootless autostart) set up for
 /// network `dir`?
 fn service_registered(dir: &Path) -> bool {
+    if config::rootless() && cfg!(target_os = "macos") {
+        return agent_plist(dir).is_ok_and(|p| p.exists());
+    }
     if config::rootless() {
         let unit = user_unit_path(dir).is_ok_and(|u| u.exists());
         let cron = std::process::Command::new("crontab")
@@ -3230,6 +3248,11 @@ fn service_registered(dir: &Path) -> bool {
 /// Stops network `dir`'s service without removing it (the service manager would otherwise start
 /// the old configuration again right away).
 fn stop_service(dir: &Path) {
+    if config::rootless() && cfg!(target_os = "macos") {
+        agent_stop(dir);
+        stop_other_daemons(dir); // one started directly (installed over ssh)
+        return;
+    }
     if config::rootless() {
         if user_unit_path(dir).is_ok_and(|u| u.exists()) {
             let _ = systemctl(&["--user", "stop", &networks::service(dir)]);
@@ -4206,7 +4229,10 @@ fn install(dir: &Path) -> Result<()> {
     let bin = if exe.starts_with("/usr/") || exe.starts_with("/opt/") {
         exe
     } else {
-        std::fs::copy(&exe, BIN_PATH).with_context(|| format!("copying binary to {BIN_PATH}"))?;
+        // Never onto itself: that would leave an empty file.
+        if Path::new(BIN_PATH).canonicalize().ok().as_ref() != Some(&exe) {
+            std::fs::copy(&exe, BIN_PATH).with_context(|| format!("copying binary to {BIN_PATH}"))?;
+        }
         PathBuf::from(BIN_PATH)
     };
     let dir = std::path::absolute(dir)?;
@@ -4435,7 +4461,117 @@ fn install_launchd(dir: &Path, bin: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `meshvpn [options] up`, started from any path.
+/// macOS without root: a launch agent of this user (`~/Library/LaunchAgents`).
+fn agent_plist(dir: &Path) -> Result<PathBuf> {
+    Ok(home()?.join(format!("Library/LaunchAgents/{}.plist", launchd_label(dir))))
+}
+
+/// The launchd domains of this user: the login session at the screen (where the agents of
+/// `~/Library/LaunchAgents` start at login), and the background one (over ssh, nobody at the
+/// screen).
+fn agent_domains() -> [String; 2] {
+    let uid = sys::uid();
+    [format!("gui/{uid}"), format!("user/{uid}")]
+}
+
+/// Where the launch agent of network `dir` is loaded now, as `<domain>/<label>`.
+fn agent_loaded(dir: &Path) -> Vec<String> {
+    agent_domains()
+        .iter()
+        .map(|d| format!("{d}/{}", launchd_label(dir)))
+        .filter(|t| launchctl(&["print", t]).is_ok())
+        .collect()
+}
+
+fn agent_stop(dir: &Path) {
+    for t in agent_loaded(dir) {
+        let _ = launchctl(&["bootout", &t]);
+    }
+}
+
+/// macOS without root: a launch agent that starts meshvpn at login and again after a failure.
+/// It runs in userspace mode (no network interface without root).
+fn install_launch_agent(dir: &Path, bin: &Path) -> Result<()> {
+    let label = launchd_label(dir);
+    let plist_path = agent_plist(dir)?;
+    let log = dir.join("meshvpn.log");
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    // KeepAlive only after a failure: `up` ends with success when this network's meshvpn runs
+    // already (one started in the background domain over ssh, then the login one).
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{}</string>
+  <key>ProgramArguments</key>
+  <array><string>{}</string><string>--dir</string><string>{}</string><string>up</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>3</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>{}</string>
+  <key>StandardErrorPath</key><string>{}</string>
+</dict>
+</plist>
+"#,
+        esc(&label),
+        esc(&bin.display().to_string()),
+        esc(&dir.display().to_string()),
+        esc(&log.display().to_string()),
+        esc(&log.display().to_string())
+    );
+    agent_stop(dir);
+    for (pid, cmd) in stop_other_daemons(dir) {
+        println!("Stopped a meshvpn that was already running (pid {pid}: {cmd}).");
+    }
+    // From an install before: started at boot by cron.
+    remove_cron_entry(dir);
+    std::fs::create_dir_all(plist_path.parent().unwrap())?;
+    std::fs::write(&plist_path, plist)?;
+    let plist_arg = plist_path.to_string_lossy().into_owned();
+    let [gui, user] = agent_domains();
+    let at_screen = launchctl(&["bootstrap", &gui, &plist_arg]).is_ok();
+    // Nobody logged in at the screen (installed over ssh): the background domain, and where
+    // launchd refuses that too, started directly. The agent takes over at the next login.
+    if !at_screen && launchctl(&["bootstrap", &user, &plist_arg]).is_err() {
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
+        let mut c = std::process::Command::new(bin);
+        c.arg("--dir")
+            .arg(dir)
+            .arg("up")
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out);
+        sys::detach(&mut c);
+        c.spawn().context("starting meshvpn")?;
+    }
+    let mut running = false;
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if control::is_running(dir) {
+            running = true;
+            break;
+        }
+    }
+    if !running {
+        bail!("meshvpn did not start - see: tail {}", log.display());
+    }
+    println!("meshvpn is running for this user (no root needed).");
+    if at_screen {
+        println!("  It starts again when you log in.");
+    } else {
+        println!("  It runs until the Mac restarts, and from then on whenever you log in at the screen.");
+    }
+    println!(
+        "  status: meshvpn{} status   logs: tail -f {}",
+        networks::flag(dir),
+        log.display()
+    );
+    Ok(())
+}
+
+/// `meshvpn [options] up`, started from any path./// `meshvpn [options] up`, started from any path.
 fn is_daemon_cmdline(args: &[String]) -> bool {
     let is_meshvpn = args
         .first()
@@ -4636,21 +4772,29 @@ fn install_user(dir: &Path) -> Result<()> {
     Config::load(dir)?;
     let home = home()?;
     let exe = std::env::current_exe()?.canonicalize()?;
+    // Compared as real paths: a home reached through a symlink (macOS: /tmp is /private/tmp).
+    let real_home = home.canonicalize().unwrap_or_else(|_| home.clone());
     let permanent = [
         Path::new("/usr"),
         Path::new("/opt"),
-        &home.join(".local/bin"),
-        &home.join("bin"),
+        &real_home.join(".local/bin"),
+        &real_home.join("bin"),
     ];
     let bin = if permanent.iter().any(|p| exe.starts_with(p)) {
         exe
     } else {
         let bin = home.join(".local/bin/meshvpn");
         std::fs::create_dir_all(bin.parent().unwrap())?;
-        std::fs::copy(&exe, &bin).with_context(|| format!("copying binary to {}", bin.display()))?;
+        // Never onto itself: that would leave an empty file.
+        if bin.canonicalize().ok().as_ref() != Some(&exe) {
+            std::fs::copy(&exe, &bin).with_context(|| format!("copying binary to {}", bin.display()))?;
+        }
         bin
     };
     let dir = std::path::absolute(dir)?;
+    if cfg!(target_os = "macos") {
+        return install_launch_agent(&dir, &bin);
+    }
     for (pid, cmd) in stop_other_daemons(&dir) {
         println!("Stopped a meshvpn that was already running (pid {pid}: {cmd}).");
     }
@@ -4760,6 +4904,12 @@ fn install_background(dir: &Path, bin: &Path, log: &Path) -> Result<()> {
 }
 
 fn uninstall_user(dir: &Path) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        agent_stop(dir);
+        if let Ok(p) = agent_plist(dir) {
+            std::fs::remove_file(p).ok();
+        }
+    }
     if let Ok(unit) = user_unit_path(dir)
         && unit.exists()
     {

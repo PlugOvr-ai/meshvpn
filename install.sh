@@ -9,7 +9,8 @@
 #   curl -fsSL .../install.sh | sudo sh -s -- join mesh1-...
 #
 # Without root (rootless: binary in ~/.local/bin, config in ~/.config/meshvpn, userspace
-# networking, a systemd user service). Used automatically when sudo is missing:
+# networking, a systemd user service or on macOS a launch agent). Used automatically when sudo is
+# missing, and on a Mac for users who aren't admins:
 #
 #   curl -fsSL .../install.sh | sh -s -- --user join mesh1-...
 #
@@ -69,9 +70,6 @@ case "$OS/$(uname -m)" in
     Linux/* | Darwin/*) die "no prebuilt binary for CPU architecture $(uname -m) - build from source: cargo install --git https://github.com/$REPO" ;;
     *) die "this installer is for Linux and macOS (found $OS)" ;;
 esac
-if [ "$OS" = Darwin ] && [ -n "$ROOTLESS" ]; then
-    die "on macOS meshvpn needs root (it creates a network interface) - run the installer with sudo"
-fi
 
 case "$DESKTOP" in
     "" | xfce | mate | cinnamon) ;;
@@ -82,6 +80,11 @@ if [ -n "$ROOTLESS" ] && [ "$(id -u)" -eq 0 ]; then
 fi
 if [ "$(id -u)" -ne 0 ] && [ -z "$ROOTLESS" ] && ! command -v sudo >/dev/null 2>&1; then
     say "Not root and no sudo here: installing rootless (for the current user only)."
+    ROOTLESS=1
+fi
+# A Mac user who isn't an admin can't use sudo.
+if [ "$OS" = Darwin ] && [ "$(id -u)" -ne 0 ] && [ -z "$ROOTLESS" ] && ! id -Gn | tr ' ' '\n' | grep -qx admin; then
+    say "Not an admin on this Mac: installing rootless (for the current user only)."
     ROOTLESS=1
 fi
 # Without root there is no package manager: Xfce and MATE come packed instead (with Chromium,
@@ -237,7 +240,7 @@ fi
 tar -xzf "$TMP/$ARCHIVE" -C "$TMP"
 $SUDO mkdir -p "$BIN_DIR"
 $SUDO install -m 0755 "$TMP/meshvpn" "$BIN_DIR/meshvpn"
-if [ "$OS" = Darwin ] && [ "$BIN_DIR" != /usr/local/bin ]; then
+if [ "$OS" = Darwin ] && [ -z "$ROOTLESS" ] && [ "$BIN_DIR" != /usr/local/bin ]; then
     $SUDO mkdir -p /usr/local/bin && $SUDO ln -sf "$BIN_DIR/meshvpn" /usr/local/bin/meshvpn
 fi
 if [ -n "$PROXY" ]; then
@@ -254,7 +257,10 @@ if [ -n "$ROOTLESS" ]; then
     say "Rootless install: config in $MESH_DIR, userspace networking - other nodes reach the services here, ssh to *.mesh works directly, other programs reach the mesh via socks5h://127.0.0.1:1055."
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
-        *) say "note: $BIN_DIR is not in your PATH - add it, e.g.: echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.profile" ;;
+        *)
+            # zsh, the Mac's shell, doesn't read ~/.profile.
+            PROFILE="~/.profile"; [ "$OS" = Darwin ] && PROFILE="~/.zprofile"
+            say "note: $BIN_DIR is not in your PATH - add it, e.g.: echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> $PROFILE" ;;
     esac
     # shellcheck disable=SC2086
     if [ $# -gt 0 ]; then
