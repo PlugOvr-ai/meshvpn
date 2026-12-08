@@ -8,6 +8,16 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.26] - 2026-12-08
+
+### Fixed
+
+- The SSH server's host key on hardened machines (only ECDSA keys, only ECDH over NIST curves,
+  AES-CTR, as on some boards): 0.34.25 couldn't ask such a server for its key and still
+  published the ED25519 key from `/etc/ssh`, so ssh kept saying "REMOTE HOST IDENTIFICATION HAS
+  CHANGED". meshvpn now offers every algorithm when asking, then tries `ssh-keyscan`, then the
+  HostKey lines of sshd's configuration.
+
 ## [0.34.25] - 2026-12-07
 
 ### Added

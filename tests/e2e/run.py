@@ -1439,11 +1439,13 @@ def test_userspace(lab):
 
 @test
 def test_ssh_host_key_probe(lab):
-    """An sshd with only an ECDSA host key (HostKey lines, as on some boards): the mesh's known_hosts
-    has the key it really presents, so ssh with strict checking gets in."""
+    """A hardened sshd (as on an NVIDIA DRIVE AGX): only an ECDSA host key, only ECDH over P-521
+    and AES-256-GCM. The mesh's known_hosts has the key it really presents, so ssh with strict checking
+    gets in."""
     net, (server, laptop) = mesh(lab, ["server", "laptop"])
-    server.sh("ssh-keygen -A; printf 'HostKey /etc/ssh/ssh_host_ecdsa_key\\n' > /etc/ssh/sshd_config.d/00-hostkey.conf; "
-              "pkill -HUP -o -x sshd; true")
+    server.sh("ssh-keygen -A; printf 'HostKey /etc/ssh/ssh_host_ecdsa_key\\nKexAlgorithms ecdh-sha2-nistp521\\n"
+              "Ciphers aes256-gcm@openssh.com\\n' > /etc/ssh/sshd_config.d/00-hostkey.conf; "
+              "rm -f /usr/bin/ssh-keyscan; pkill -HUP -o -x sshd; true")
     server.stop()
     server.up()
     ecdsa = server.sh("cut -d' ' -f2 /etc/ssh/ssh_host_ecdsa_key.pub").strip()
