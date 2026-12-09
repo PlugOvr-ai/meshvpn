@@ -166,7 +166,7 @@ function msg(kind, payload) {
 }
 function send(kind, payload) { if (ws && ws.readyState === 1) ws.send(msg(kind, payload)); }
 function u16s(...v) { const b = new Uint8Array(v.length * 2); const d = new DataView(b.buffer); v.forEach((x, i) => d.setUint16(i * 2, Math.max(0, Math.min(65535, x | 0)), true)); return b; }
-function notice(text, ms) { const n = $("notice"); n.textContent = text; n.hidden = false; clearTimeout(notice.t); if (ms) notice.t = setTimeout(() => n.hidden = true, ms); }
+function notice(text, ms) { const n = $("notice"); n.textContent = text; n.hidden = false; clearTimeout(notice.t); notice.last = text; notice.at = Date.now(); if (ms) notice.t = setTimeout(() => n.hidden = true, ms); }
 
 function wantedSize() { return [Math.floor(area.clientWidth), Math.floor(area.clientHeight)]; }
 // On high-density screens (Retina: 2 screen pixels per page pixel) the browser smooths the
@@ -185,13 +185,16 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws?token=${token}`);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { $("dot").classList.add("on"); send(C_RESIZE, u16s(...wantedSize())); videoOffer(); canvas.focus(); };
+  ws.onopen = () => { notice.last = null; $("dot").classList.add("on"); send(C_RESIZE, u16s(...wantedSize())); videoOffer(); canvas.focus(); };
   ws.onclose = () => {
     $("dot").classList.remove("on");
     for (const r of reads.values()) r.reject(new Error("disconnected"));
     reads.clear();
-    notice(ending ? "Session ended. Click here to start a new one." : "Disconnected. Click here to reconnect.");
+    // Why it ended (the node refused, ssh failed) stays readable, not covered by the generic line.
+    const why = notice.last && Date.now() - notice.at < 15000 ? notice.last + " - " : "";
+    notice(why + (ending ? "Session ended. Click here to start a new one." : "Disconnected. Click here to reconnect."));
     ending = false;
+    notice.last = null;
     $("notice").onclick = () => { $("notice").hidden = true; $("notice").onclick = null; connect(); };
   };
   ws.onmessage = ev => handle(new Uint8Array(ev.data));

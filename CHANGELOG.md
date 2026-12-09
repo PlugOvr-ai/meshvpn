@@ -8,6 +8,25 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.27] - 2026-12-09
+
+### Added
+
+- `meshvpn desktop <node>` opens the machine's own desktop - GNOME on Ubuntu ("Ubuntu on Xorg"),
+  the Raspberry Pi desktop, KDE - in a session of its own: the X11 session its display manager
+  offers, without a monitor or anyone logged in at the machine. It is the default where there is
+  one (a desktop chosen with `setup --desktop` still comes first); `--session system` asks for
+  it, `sudo meshvpn desktop setup --desktop system` makes it the node's choice and installs the
+  system's Xvfb where GNOME or KDE need it.
+
+### Fixed
+
+- The browser showed only "Disconnected" when the node refused a session (for example
+  `--screen` with nobody logged in at the machine's screen): the reason stays readable now.
+- A desktop that resized the screen to its own preferred size as it started (GNOME) showed a
+  picture of the wrong size: meshvpn sets the browser's size again.
+- "Xfce stopped right after starting" named Xfce for any desktop that failed to start.
+
 ## [0.34.26] - 2026-12-08
 
 ### Fixed

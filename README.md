@@ -489,6 +489,13 @@ applications you want to run.
   runs on the system's Xvfb with Mesa's software rendering (installed with it): fine for office work, slower than the
   others. Screen lockers don't start in Xfce and MATE sessions (they would lock a desktop only a browser shows);
   Cinnamon starts its own, so an idle Cinnamon session can lock and then needs the account's password.
+* **The machine's own desktop** (GNOME on Ubuntu, the Raspberry Pi desktop, KDE, ...): meshvpn starts the X11
+  session the display manager offers (`/usr/share/xsessions`) on a screen of its own - no monitor, no login screen,
+  nobody needs to be logged in at the machine. `meshvpn desktop <node>` picks it by default when the node has one
+  (unless the node chose another desktop with `setup --desktop`); `--session system` asks for it.
+  `sudo meshvpn desktop setup --desktop system` makes it the node's choice and installs what GNOME or KDE need for
+  this (the system's Xvfb and Mesa: they draw with OpenGL, here on the CPU). Wayland-only desktops (GNOME 48 and
+  later without an Xorg session, labwc) can't run on a virtual screen: Xfce or the built-in desktop then.
 * **Xfce or MATE without root,** for example in a Docker image where you aren't root:
   `curl -fsSL .../install.sh | sh -s -- --user --desktop xfce join mesh1-...` (or `--desktop mate`; or `sh
   meshvpn-full-<arch>.run [--desktop mate] join mesh1-...` from the release, for machines without internet). Without a

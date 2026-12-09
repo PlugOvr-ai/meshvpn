@@ -16,7 +16,7 @@ const PAGE: &str = include_str!("viewer.html");
 pub struct Target {
     pub node: NodeView,
     pub remote: Remote,
-    /// "auto" (the node's choice), "xfce", "mate", "cinnamon", "plain" or "screen".
+    /// "auto" (the node's choice), "system", "xfce", "mate", "cinnamon", "plain" or "screen".
     pub session: &'static str,
     /// A shared SSH connection (a login with a password: `Remote::login`).
     pub control: Option<std::path::PathBuf>,

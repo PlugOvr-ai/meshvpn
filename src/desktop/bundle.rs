@@ -358,6 +358,9 @@ pub fn install_login_entry() -> Result<std::path::PathBuf> {
 /// `meshvpn desktop <node>` from then on. Lean: the desktop, a terminal and D-Bus; no display
 /// manager. Cinnamon draws with OpenGL: it also gets the system's Xvfb and Mesa (on the CPU).
 pub fn install_desktop(name: &str) -> Result<()> {
+    if name == "system" {
+        return use_system_desktop();
+    }
     if !crate::sys::is_root() || crate::config::rootless() {
         // The packed desktop (installed without root) has Xfce and MATE: choosing is all there is.
         let packed = user_base().map(|b| b.with_file_name("desktop-full/opt/meshvpn-desktop-full"));
@@ -442,6 +445,74 @@ pub fn install_desktop(name: &str) -> Result<()> {
     }
     std::fs::write(default, name)?;
     Ok(())
+}
+
+/// `meshvpn desktop setup --desktop system`: the machine's own desktop (its X11 session) as its
+/// choice; for one that draws with OpenGL (GNOME) the system's Xvfb and Mesa, if missing.
+fn use_system_desktop() -> Result<()> {
+    #[cfg(not(unix))]
+    bail!("desktop sessions run on Linux nodes");
+    #[cfg(unix)]
+    {
+        use crate::desktop::session::{system_session, system_xvfb};
+        let Some(s) = system_session() else {
+            bail!(
+                "this machine has no X11 desktop meshvpn can start (none in /usr/share/xsessions; Wayland-only \
+                 desktops can't run on a virtual screen) - use xfce, mate or cinnamon"
+            );
+        };
+        let root = crate::sys::is_root() && !crate::config::rootless();
+        let has = |c: &str| {
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|d| d.join(c).is_file()))
+                .unwrap_or(false)
+        };
+        if (s.needs_gl && system_xvfb().is_none()) || !has("dbus-launch") {
+            if !root {
+                bail!(
+                    "{} needs the system's Xvfb and dbus-launch - installing them needs root: try again with sudo",
+                    s.label
+                );
+            }
+            let script = if has("apt-get") {
+                "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                 xvfb libgl1-mesa-dri dbus-x11"
+            } else if has("dnf") {
+                "dnf install -y xorg-x11-server-Xvfb mesa-dri-drivers dbus-x11"
+            } else if has("zypper") {
+                "zypper --non-interactive install xorg-x11-server-Xvfb Mesa-dri dbus-1-x11"
+            } else if has("apk") {
+                "apk add xvfb mesa-dri-gallium dbus-x11"
+            } else {
+                bail!("no supported package manager (apt, dnf, zypper, apk) - install Xvfb and dbus-launch yourself");
+            };
+            println!(
+                "Installing what {} needs on a virtual screen (Xvfb, Mesa, D-Bus)...",
+                s.label
+            );
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .status()
+                .context("running the package manager")?
+                .success();
+            if !ok {
+                bail!("installing Xvfb failed (see above)");
+            }
+        }
+        let file = if root {
+            Some(PathBuf::from(DEFAULT_FILE))
+        } else {
+            user_default_file()
+        };
+        let file = file.ok_or_else(|| anyhow!("no home directory to note the choice in"))?;
+        if let Some(d) = file.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(&file, "system")?;
+        println!("{} ({}) is this machine's desktop", s.label, s.id);
+        Ok(())
+    }
 }
 
 /// A browser older than this has missed security fixes: Chromium publishes them about weekly.

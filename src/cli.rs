@@ -310,9 +310,10 @@ enum Cmd {
         /// Old flag; printing only is now the default.
         #[arg(long, hide = true)]
         no_browser: bool,
-        /// Which desktop: xfce, mate or cinnamon (installed on the node with `meshvpn desktop setup
-        /// --desktop`), or plain (meshvpn's built-in minimal one). Default: the node's choice.
-        #[arg(long, value_parser = ["xfce", "mate", "cinnamon", "plain"], conflicts_with_all = ["xfce", "plain", "screen"])]
+        /// Which desktop: system (the node's own, e.g. GNOME), xfce, mate or cinnamon (installed on
+        /// the node with `meshvpn desktop setup --desktop`), or plain (meshvpn's built-in minimal
+        /// one). Default: the node's choice.
+        #[arg(long, value_parser = ["system", "xfce", "mate", "cinnamon", "plain"], conflicts_with_all = ["xfce", "plain", "screen"])]
         session: Option<String>,
         /// Same as --session xfce.
         #[arg(long, conflicts_with = "plain")]
@@ -563,8 +564,9 @@ enum DesktopCmd {
         #[arg(long)]
         from: Option<PathBuf>,
         /// Also install a desktop with the system's package manager (needs root): xfce, mate or
-        /// cinnamon. It becomes this machine's choice for `meshvpn desktop`.
-        #[arg(long, value_parser = ["xfce", "mate", "cinnamon"])]
+        /// cinnamon; or system: the machine's own desktop (e.g. GNOME; installs only what it needs
+        /// to run on a virtual screen). It becomes this machine's choice for `meshvpn desktop`.
+        #[arg(long, value_parser = ["system", "xfce", "mate", "cinnamon"])]
         desktop: Option<String>,
         /// Same as --desktop xfce.
         #[arg(long, conflicts_with = "desktop")]
@@ -2354,6 +2356,7 @@ fn desktop_session(session: Option<&str>, xfce: bool, plain: bool, screen: bool)
         Some("xfce") => "xfce",
         Some("mate") => "mate",
         Some("cinnamon") => "cinnamon",
+        Some("system") => "system",
         Some(_) => "plain",
         None if screen => "screen",
         None if xfce => "xfce",

@@ -2802,10 +2802,14 @@ def test_desktop_desk(lab):
           "no second session")
 
 
-def desktop_from_packages(lab, name, session_cmd, terminal):
-    """setup --desktop NAME, then that desktop by default: its session runs, a terminal of it takes typing."""
+def desktop_from_packages(lab, name, session_cmd, terminal, prepare=None, image=IMAGE):
+    """setup --desktop NAME, then that desktop by default: its session runs, a terminal of it takes typing.
+    prepare: a command run first (the machine's own desktop installed as its distribution does)."""
     check(DESKTOP_BUNDLE, "needs --desktop-bundle (build it with desktop/build-bundle.sh)")
-    box = lab.node("box", [lab.network("net")], caps=False, cmd=["sleep", "infinity"])
+    box = lab.node("box", [lab.network("net")], caps=False, cmd=["sleep", "infinity"], image=image)
+    if prepare:
+        box.sh(prepare, timeout=1500)
+        run(["docker", "cp", os.path.join(HERE, "fixtures", "desktop_client.py"), f"{box.c}:/usr/local/bin/"])
     run(["docker", "cp", DESKTOP_BUNDLE, f"{box.c}:/tmp/desktop.tar.gz"])
     out = box.mv(f"desktop setup --from /tmp/desktop.tar.gz --desktop {name}", timeout=1500)
     check(f"{name} installed" in out, out[-800:])
@@ -2824,8 +2828,8 @@ def desktop_from_packages(lab, name, session_cmd, terminal):
     check(box.sh(f"pgrep -u agent -f '{session_cmd}'", ok=False).returncode == 0, f"{session_cmd} runs as agent: {log}")
     wait(lambda: box.sh("cat /tmp/de_typed", ok=False).stdout.strip() == "typed-in-the-desktop",
          f"typing into {name}'s terminal", 15)
-    # No screen locker in a session only a browser shows (Cinnamon starts its own over D-Bus).
-    if name != "cinnamon":
+    # No screen locker in a session only a browser shows (Cinnamon and GNOME have theirs built in).
+    if name not in ("cinnamon", "system"):
         check(box.sh("pgrep -u agent -f 'screensaver|light-locker'", ok=False).returncode != 0, "no screen locker")
 
 
@@ -2839,6 +2843,24 @@ def test_desktop_mate(lab):
 def test_desktop_cinnamon(lab):
     """meshvpn desktop setup --desktop cinnamon: Cinnamon on the system's Xvfb with software OpenGL."""
     desktop_from_packages(lab, "cinnamon", "cinnamon-session", "x-terminal-emulator")
+
+
+@test
+def test_desktop_system(lab):
+    """setup --desktop system on Ubuntu 24.04: its own desktop ("Ubuntu on Xorg", GNOME, from
+    /usr/share/xsessions) on the system's Xvfb that setup installs; typing into its terminal. A container
+    has no logind or UPower, which a real machine has: the system bus is started here, systemd's leftover
+    seats directory removed (GNOME Shell would ask logind), and the two GNOME parts needing them dropped."""
+    prepare = (
+        "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
+        "python3 procps dbus ubuntu-session gnome-shell gnome-terminal gnome-shell-extension-ubuntu-dock >/dev/null "
+        "&& useradd -m -s /bin/bash agent && mkdir -p /run/dbus && dbus-daemon --system --fork "
+        "&& rm -rf /run/systemd/seats "
+        "&& sed -i 's/org.gnome.SettingsDaemon.Power;//' /usr/share/gnome-session/sessions/ubuntu.session "
+        "&& echo Hidden=true >> /etc/xdg/autostart/org.gnome.SettingsDaemon.UsbProtection.desktop "
+        "&& test -f /usr/share/xsessions/ubuntu-xorg.desktop"
+    )
+    desktop_from_packages(lab, "system", "gnome-shell", "gnome-terminal", prepare=prepare, image="ubuntu:24.04")
 
 
 VIRTUALGL_DEB = ("virtualgl_3.1.5_amd64.deb", "df3f7788ce41b182a47c0d298e5cd6d2d63579522cb41825970b7726e825485e")

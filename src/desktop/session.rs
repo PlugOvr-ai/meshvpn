@@ -159,6 +159,9 @@ pub enum Mode {
     Xfce,
     Mate,
     Cinnamon,
+    /// The machine's own desktop (GNOME, the Pi's desktop, ...): its X11 session, as a display
+    /// manager would start it, on a screen of its own.
+    System,
     /// The screen of the machine itself: the desktop someone is logged in to there (X11).
     Screen,
 }
@@ -170,6 +173,7 @@ impl Mode {
             Mode::Xfce => "xfce",
             Mode::Mate => "mate",
             Mode::Cinnamon => "cinnamon",
+            Mode::System => "system",
             Mode::Screen => "screen",
         }
     }
@@ -180,14 +184,22 @@ impl Mode {
             Mode::Xfce => "Xfce",
             Mode::Mate => "MATE",
             Mode::Cinnamon => "Cinnamon",
+            Mode::System => system_session().map_or("the machine's own desktop", |s| s.label.as_str()),
             Mode::Screen => "the machine's screen",
         }
     }
 
     fn from_name(name: &str) -> Option<Mode> {
-        [Mode::Plain, Mode::Xfce, Mode::Mate, Mode::Cinnamon, Mode::Screen]
-            .into_iter()
-            .find(|m| m.name() == name)
+        [
+            Mode::Plain,
+            Mode::Xfce,
+            Mode::Mate,
+            Mode::Cinnamon,
+            Mode::System,
+            Mode::Screen,
+        ]
+        .into_iter()
+        .find(|m| m.name() == name)
     }
 
     /// Its programs are there (Cinnamon also needs an X server with OpenGL: the system's Xvfb).
@@ -196,24 +208,29 @@ impl Mode {
             Mode::Xfce => has_xfce(),
             Mode::Mate => which("mate-session"),
             Mode::Cinnamon => which("cinnamon-session") && system_xvfb().is_some(),
+            Mode::System => system_session().is_some_and(|s| !s.needs_gl || system_xvfb().is_some()),
             Mode::Plain | Mode::Screen => true,
         }
     }
 
     /// The variables a session of this desktop has (a display manager would set them): its
     /// window manager wants to know it's X11, its programs which desktop they are in.
-    fn environment(self) -> Vec<(&'static str, &'static str)> {
+    fn environment(self) -> Vec<(&'static str, String)> {
         let (current, session) = match self {
             Mode::Xfce => ("XFCE", "xfce"),
             Mode::Mate => ("MATE", "mate"),
             Mode::Cinnamon => ("X-Cinnamon", "cinnamon"),
-            Mode::Plain | Mode::Screen => return vec![("XDG_SESSION_TYPE", "x11")],
+            Mode::System => match system_session() {
+                Some(s) => return s.environment(),
+                None => return vec![("XDG_SESSION_TYPE", "x11".into())],
+            },
+            Mode::Plain | Mode::Screen => return vec![("XDG_SESSION_TYPE", "x11".into())],
         };
         vec![
-            ("XDG_SESSION_TYPE", "x11"),
-            ("XDG_CURRENT_DESKTOP", current),
-            ("XDG_SESSION_DESKTOP", session),
-            ("DESKTOP_SESSION", session),
+            ("XDG_SESSION_TYPE", "x11".into()),
+            ("XDG_CURRENT_DESKTOP", current.into()),
+            ("XDG_SESSION_DESKTOP", session.into()),
+            ("DESKTOP_SESSION", session.into()),
         ]
     }
 
@@ -225,6 +242,7 @@ impl Mode {
             // Software rendering: the X server's OpenGL is Mesa's, on the CPU.
             Mode::Cinnamon if which("cinnamon-session-cinnamon2d") => "cinnamon-session-cinnamon2d",
             Mode::Cinnamon => "cinnamon-session --session cinnamon2d",
+            Mode::System => system_session()?.exec.as_str(),
             Mode::Plain | Mode::Screen => return None,
         };
         Some(if which("dbus-launch") {
@@ -237,7 +255,188 @@ impl Mode {
 
 /// The desktops meshvpn can run, in the order "auto" tries them (after the one chosen with
 /// `meshvpn desktop setup --desktop`).
-pub const DESKTOPS: [&str; 3] = ["xfce", "mate", "cinnamon"];
+pub const DESKTOPS: [&str; 4] = ["system", "xfce", "mate", "cinnamon"];
+
+/// An X11 desktop of the machine, as its display manager offers it (/usr/share/xsessions).
+#[derive(Debug, Clone, PartialEq)]
+pub struct XSession {
+    /// The file's name without .desktop ("ubuntu-xorg").
+    pub id: String,
+    pub label: String,
+    pub exec: String,
+    /// DesktopNames: what XDG_CURRENT_DESKTOP says ("ubuntu:GNOME").
+    pub desktops: String,
+    /// It draws with OpenGL (GNOME, KDE, ...): needs the system's Xvfb, with Mesa.
+    pub needs_gl: bool,
+}
+
+impl XSession {
+    /// From a session file's text; None for what isn't a desktop to start here.
+    fn parse(id: &str, text: &str) -> Option<XSession> {
+        let mut section = "";
+        let mut keys: HashMap<&str, &str> = HashMap::new();
+        for l in text.lines().map(str::trim) {
+            if l.starts_with('[') {
+                section = l;
+            } else if section == "[Desktop Entry]"
+                && let Some((k, v)) = l.split_once('=')
+            {
+                keys.entry(k.trim()).or_insert(v.trim());
+            }
+        }
+        let exec = keys.get("Exec").copied().filter(|e| !e.is_empty())?;
+        if ["true", "True"]
+            .iter()
+            .any(|t| keys.get("Hidden") == Some(t) || keys.get("NoDisplay") == Some(t))
+        {
+            return None;
+        }
+        // "default": the user's ~/.xsession through Xsession - nothing of its own. meshvpn's own
+        // entry (setup --login) would start meshvpn in its own session.
+        if exec == "default" || id == "lightdm-xsession" || exec.contains("meshvpn") {
+            return None;
+        }
+        // Those meshvpn starts by name, with their settings for a virtual screen.
+        if ["xfce4-session", "startxfce4", "mate-session", "cinnamon-session"]
+            .iter()
+            .any(|c| exec.contains(c))
+        {
+            return None;
+        }
+        if let Some(t) = keys.get("TryExec").filter(|t| !t.is_empty())
+            && !(t.starts_with('/') && Path::new(t).is_file() || !t.starts_with('/') && which(t))
+        {
+            return None;
+        }
+        let needs_gl = [
+            "gnome-session",
+            "gnome-shell",
+            "startplasma",
+            "startkde",
+            "budgie",
+            "unity",
+            "pantheon",
+        ]
+        .iter()
+        .any(|c| exec.contains(c));
+        Some(XSession {
+            id: id.to_string(),
+            label: keys
+                .get("Name")
+                .copied()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(id)
+                .to_string(),
+            exec: exec.to_string(),
+            desktops: keys
+                .get("DesktopNames")
+                .copied()
+                .unwrap_or("")
+                .trim_end_matches(';')
+                .replace(';', ":"),
+            needs_gl,
+        })
+    }
+
+    /// The variables its display manager would set, and the session's own configuration
+    /// directories as Debian's and Ubuntu's Xsession add them (Ubuntu's look is in xdg-ubuntu).
+    fn environment(&self) -> Vec<(&'static str, String)> {
+        let mut v = vec![
+            ("XDG_SESSION_TYPE", "x11".to_string()),
+            ("XDG_SESSION_DESKTOP", self.id.clone()),
+            ("DESKTOP_SESSION", self.id.clone()),
+        ];
+        if !self.desktops.is_empty() {
+            v.push(("XDG_CURRENT_DESKTOP", self.desktops.clone()));
+        }
+        let base = self
+            .id
+            .trim_end_matches("-xorg")
+            .trim_end_matches("-x11")
+            .trim_end_matches("-x");
+        let first = self.desktops.split(':').next().unwrap_or("").to_lowercase();
+        let names = [self.id.as_str(), base, first.as_str()];
+        if let Some(d) = names
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("/etc/xdg/xdg-{n}"))
+            .find(|d| Path::new(d).is_dir())
+        {
+            let rest = std::env::var("XDG_CONFIG_DIRS")
+                .ok()
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "/etc/xdg".into());
+            v.push(("XDG_CONFIG_DIRS", format!("{d}:{rest}")));
+        }
+        if let Some(d) = names
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("/usr/share/{n}"))
+            .find(|d| Path::new(d).is_dir())
+        {
+            let rest = std::env::var("XDG_DATA_DIRS")
+                .ok()
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+            v.push(("XDG_DATA_DIRS", format!("{d}:{rest}")));
+        }
+        v
+    }
+}
+
+/// The order a machine's X11 sessions are preferred in: its distribution's own desktop first.
+fn xsession_rank(id: &str) -> usize {
+    const PREFERRED: [&str; 12] = [
+        "ubuntu-xorg",
+        "ubuntu",
+        "gnome-xorg",
+        "gnome",
+        "plasmax11",
+        "plasma",
+        "rpd-x",
+        "LXDE-pi-x",
+        "LXDE-pi",
+        "lxde",
+        "lxqt",
+        "budgie-desktop",
+    ];
+    PREFERRED.iter().position(|p| *p == id).unwrap_or(PREFERRED.len())
+}
+
+fn pick_xsession(mut found: Vec<XSession>) -> Option<XSession> {
+    found.sort_by(|a, b| {
+        xsession_rank(&a.id)
+            .cmp(&xsession_rank(&b.id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    found.into_iter().next()
+}
+
+/// The machine's own X11 desktop, if it has one meshvpn can start (Wayland-only ones can't run
+/// on a virtual X screen).
+pub fn system_session() -> Option<&'static XSession> {
+    static S: std::sync::OnceLock<Option<XSession>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let mut found = vec![];
+        for dir in ["/usr/share/xsessions", "/usr/local/share/xsessions"] {
+            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Some(id) = name.strip_suffix(".desktop") else {
+                    continue;
+                };
+                if let Some(s) = std::fs::read_to_string(e.path())
+                    .ok()
+                    .and_then(|t| XSession::parse(id, &t))
+                {
+                    found.push(s);
+                }
+            }
+        }
+        pick_xsession(found)
+    })
+    .as_ref()
+}
 
 /// The system's Xvfb (with OpenGL through Mesa), unlike the bundled one.
 pub fn system_xvfb() -> Option<PathBuf> {
@@ -260,6 +459,20 @@ pub fn resolve_mode(want: &str) -> Result<Mode> {
     if let Some(m) = Mode::from_name(want) {
         if m.installed() {
             return Ok(m);
+        }
+        if m == Mode::System {
+            match system_session() {
+                Some(s) => bail!(
+                    "{} draws with OpenGL and needs the system's Xvfb - install it with `sudo meshvpn desktop setup \
+                     --desktop system` there",
+                    s.label
+                ),
+                None => bail!(
+                    "this machine has no X11 desktop meshvpn can start (none in /usr/share/xsessions; Wayland-only \
+                     desktops can't run on a virtual screen) - use Xfce (`sudo meshvpn desktop setup --desktop xfce`) \
+                     or the built-in desktop (--plain)"
+                ),
+            }
         }
         bail!(
             "{} is not installed on this machine - install it with `sudo meshvpn desktop setup --desktop {}` \
@@ -544,7 +757,9 @@ pub fn run(want: &str) -> Result<()> {
     // NVIDIA's EGL, which VirtualGL drives without it: there the bundled one will do (machines
     // where no one may install the system's Xvfb).
     let mut gpu = if watchdog::no_gpu() { vec![] } else { gl_on_gpu() };
-    let glx = mode == Mode::Cinnamon || (!gpu.is_empty() && !nvidia_egl(&gpu));
+    let glx = mode == Mode::Cinnamon
+        || (mode == Mode::System && system_session().is_some_and(|s| s.needs_gl))
+        || (!gpu.is_empty() && !nvidia_egl(&gpu));
     let system = glx.then(system_xvfb).flatten();
     if !gpu.is_empty() && system.is_none() && !nvidia_egl(&gpu) {
         warn!(
@@ -1141,7 +1356,7 @@ struct AppEnv {
     /// Chrome's own profile for this desktop (see `browser_home`).
     chrome_home: Option<PathBuf>,
     /// What the desktop's programs check to know where they are (XDG_SESSION_TYPE and co.).
-    desktop: Vec<(&'static str, &'static str)>,
+    desktop: Vec<(&'static str, String)>,
     /// VirtualGL: OpenGL of every program on the GPU (see `gl_on_gpu`).
     gpu: Vec<(String, String)>,
 }
@@ -1303,6 +1518,12 @@ struct Desk {
     stop: bool,
     /// Xfce: its window manager manages the windows, meshvpn only follows its client list.
     external_wm: bool,
+    /// The desktop's name, for messages.
+    label: &'static str,
+    /// The size the browser asked for, and when the desktop last changed it on its own (GNOME
+    /// sets its preferred size as it starts).
+    wanted: Option<(u16, u16)>,
+    size_fixes: Vec<Instant>,
     /// The desktop session (Xfce); when it ends (log out), so does this session.
     session: Option<std::process::Child>,
     /// The machine's own screen (--screen): its size stays, and it is shared only while watched.
@@ -1467,6 +1688,9 @@ impl Desk {
             children: vec![],
             stop: false,
             external_wm,
+            label: mode.label(),
+            wanted: None,
+            size_fixes: vec![],
             session: None,
             screen: shared,
             monitors: vec![],
@@ -1543,6 +1767,7 @@ impl Desk {
                 last_touch = Instant::now();
             }
             if last_reap.elapsed() > Duration::from_secs(2) {
+                self.keep_size();
                 self.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
                 if let Some(s) = &mut self.session
                     && !matches!(s.try_wait(), Ok(None))
@@ -1565,16 +1790,17 @@ impl Desk {
                         .and_then(|r| r.value32().and_then(|mut v| v.next()))
                         .is_some_and(|w| w != 0);
                     if !wm_was_up {
-                        // Xfce gave up right away: keep the session with the built-in desktop.
-                        warn!("Xfce ended right after starting - using the built-in desktop");
+                        // The desktop gave up right away: keep the session with the built-in one.
+                        warn!("{} ended right after starting - using the built-in desktop", self.label);
                         if let Err(e) = self.become_wm() {
                             warn!("taking over the windows: {e:#}");
                         }
                         let msg = frame(
                             S_NOTICE,
                             format!(
-                                "Xfce stopped right after starting, so this is the built-in desktop. The reason is \
+                                "{} stopped right after starting, so this is the built-in desktop. The reason is \
                                  in the session log on the node: {}",
+                                self.label,
                                 self.env.dir.join("session.log").display()
                             )
                             .as_bytes(),
@@ -1891,12 +2117,23 @@ impl Desk {
             .env_remove("WAYLAND_DISPLAY")
             .envs(self.env.proxy.iter().map(|(k, v)| (k, v)))
             .envs(self.env.chrome_home.iter().map(|h| ("CHROME_CONFIG_HOME", h)))
-            .envs(self.env.desktop.iter().copied())
+            .envs(
+                self.env
+                    .desktop
+                    .iter()
+                    .filter(|(k, _)| *k != "XDG_CONFIG_DIRS")
+                    .map(|(k, v)| (*k, v)),
+            )
             .envs(self.env.gpu.iter().map(|(k, v)| (k, v)))
             .envs((!self.screen).then(|| {
-                let dirs = std::env::var("XDG_CONFIG_DIRS")
-                    .ok()
-                    .filter(|d| !d.is_empty())
+                // The desktop's own (Ubuntu's xdg-ubuntu) after meshvpn's.
+                let dirs = self
+                    .env
+                    .desktop
+                    .iter()
+                    .find(|(k, _)| *k == "XDG_CONFIG_DIRS")
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var("XDG_CONFIG_DIRS").ok().filter(|d| !d.is_empty()))
                     .unwrap_or_else(|| "/etc/xdg".into());
                 (
                     "XDG_CONFIG_DIRS",
@@ -1928,6 +2165,7 @@ impl Desk {
             // A real screen keeps its size (the browser scales it): the monitor shown, or all.
             self.show_view();
         } else if (w, h) != (self.w, self.h) || self.prev.is_empty() {
+            self.wanted = Some((w, h));
             if let Err(e) = self.set_screen_size(w, h) {
                 warn!("resizing the screen to {w}x{h}: {e:#}");
             }
@@ -1953,6 +2191,38 @@ impl Desk {
         self.dirty = true;
         let init = frame(S_INIT, &[self.w.to_le_bytes(), self.h.to_le_bytes()].concat());
         self.broadcast(&init);
+    }
+
+    /// The desktop resized the screen itself (GNOME, to its preferred size as it starts): back to
+    /// the browser's size - unless it keeps doing so, then its size, so the picture stays right.
+    fn keep_size(&mut self) {
+        if self.screen {
+            return;
+        }
+        let Ok(Ok(g)) = self.conn.get_geometry(self.root).map(|c| c.reply()) else {
+            return;
+        };
+        let now = (g.width.min(MAX_W), g.height.min(MAX_H));
+        if now == (self.w, self.h) {
+            return;
+        }
+        self.size_fixes.retain(|t| t.elapsed() < Duration::from_secs(300));
+        match self.wanted {
+            Some((w, h)) if self.size_fixes.len() < 3 => {
+                info!("the desktop set the screen to {}x{}: back to {w}x{h}", now.0, now.1);
+                self.size_fixes.push(Instant::now());
+                self.prev.clear();
+                self.resize(w, h);
+            }
+            _ => {
+                (self.w, self.h) = now;
+                self.prev = vec![0; self.w as usize * self.h as usize * 4];
+                self.full = true;
+                self.dirty = true;
+                let init = frame(S_INIT, &[self.w.to_le_bytes(), self.h.to_le_bytes()].concat());
+                self.broadcast(&init);
+            }
+        }
     }
 
     /// --screen: the monitors as RandR has them now, left to right; shown first: the primary.
@@ -3228,6 +3498,45 @@ fn parse_desktop_entry(text: &str) -> Option<App> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xsessions() {
+        let ubuntu = XSession::parse(
+            "ubuntu-xorg",
+            "[Desktop Entry]\nName=Ubuntu on Xorg\nName[de]=Ubuntu mit Xorg\nExec=env GNOME_SHELL_SESSION_MODE=ubuntu \
+             /usr/bin/gnome-session --session=ubuntu\nTryExec=sh\nType=Application\nDesktopNames=ubuntu:GNOME;\n",
+        )
+        .unwrap();
+        assert_eq!(ubuntu.label, "Ubuntu on Xorg");
+        assert_eq!(ubuntu.desktops, "ubuntu:GNOME");
+        assert!(ubuntu.needs_gl);
+        let pi = XSession::parse(
+            "LXDE-pi-x",
+            "[Desktop Entry]\nName=LXDE-pi-x\nExec=/usr/bin/startlxde-pi\n",
+        )
+        .unwrap();
+        assert!(!pi.needs_gl);
+        // Not desktops of their own here: the Xsession fallback, the ones meshvpn starts by name, missing ones.
+        assert!(XSession::parse("lightdm-xsession", "[Desktop Entry]\nName=Default\nExec=default\n").is_none());
+        assert!(XSession::parse("xfce", "[Desktop Entry]\nName=Xfce\nExec=startxfce4\n").is_none());
+        assert!(
+            XSession::parse(
+                "meshvpn-desktop",
+                "[Desktop Entry]\nName=meshvpn\nExec=/usr/local/bin/meshvpn desktop local\n"
+            )
+            .is_none()
+        );
+        assert!(XSession::parse("x", "[Desktop Entry]\nName=X\nExec=x\nTryExec=/nonexistent/x\n").is_none());
+        assert!(XSession::parse("x", "[Desktop Entry]\nName=X\nExec=x\nHidden=true\n").is_none());
+        let openbox = XSession::parse("openbox", "[Desktop Entry]\nName=Openbox\nExec=openbox-session\n").unwrap();
+        // The distribution's desktop before others.
+        assert_eq!(
+            pick_xsession(vec![openbox.clone(), pi.clone()]).unwrap().id,
+            "LXDE-pi-x"
+        );
+        assert_eq!(pick_xsession(vec![pi, ubuntu, openbox]).unwrap().id, "ubuntu-xorg");
+        assert_eq!(pick_xsession(vec![]), None);
+    }
 
     #[test]
     fn desktop_entries() {
