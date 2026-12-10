@@ -2828,6 +2828,16 @@ def desktop_from_packages(lab, name, session_cmd, terminal, prepare=None, image=
     check(box.sh(f"pgrep -u agent -f '{session_cmd}'", ok=False).returncode == 0, f"{session_cmd} runs as agent: {log}")
     wait(lambda: box.sh("cat /tmp/de_typed", ok=False).stdout.strip() == "typed-in-the-desktop",
          f"typing into {name}'s terminal", 15)
+    # GNOME's lock can't be unlocked in a session GDM doesn't know: the session never goes idle.
+    if name == "system":
+        wait(lambda: box.sh("pgrep -u agent -f 'gnome-session-inhibit --inhibit idle'", ok=False).returncode == 0,
+             "GNOME kept from going idle (no lock screen)", 30)
+        # Its lock off for this session only (it can't unlock here, and would lock again on each start).
+        env = ("P=$(pgrep -n -u agent -x gnome-shell); eval $(tr '\\0' '\\n' < /proc/$P/environ | "
+               "grep -E '^(DBUS_SESSION_BUS_ADDRESS|GSETTINGS_SCHEMA_DIR)=' | sed 's/^/export /')")
+        inside = box.sh(f"{env}; gsettings get org.gnome.desktop.lockdown disable-lock-screen", user="agent").strip()
+        outside = box.sh("gsettings get org.gnome.desktop.lockdown disable-lock-screen", user="agent").strip()
+        check((inside, outside) == ("true", "false"), f"the lock off in the session only: {inside}, {outside}")
     # No screen locker in a session only a browser shows (Cinnamon and GNOME have theirs built in).
     if name not in ("cinnamon", "system"):
         check(box.sh("pgrep -u agent -f 'screensaver|light-locker'", ok=False).returncode != 0, "no screen locker")

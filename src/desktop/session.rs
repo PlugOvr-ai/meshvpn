@@ -795,7 +795,18 @@ pub fn run(want: &str) -> Result<()> {
         dir: dir.clone(),
         proxy: login_proxy(),
         chrome_home: browser_home(),
-        desktop: mode.environment(),
+        desktop: {
+            let mut v = mode.environment();
+            if mode == Mode::System
+                && system_session().is_some_and(|s| s.exec.contains("gnome-session") || s.exec.contains("gnome-shell"))
+            {
+                match gnome_no_lock(&dir) {
+                    Some(d) => v.push(("GSETTINGS_SCHEMA_DIR", d.to_string_lossy().into_owned())),
+                    None => warn!("GNOME's screen lock stays on (glib-compile-schemas or its schemas missing)"),
+                }
+            }
+            v
+        },
         gpu,
     };
     if let Some(h) = &env.chrome_home {
@@ -1239,6 +1250,61 @@ fn no_screen_lock(dir: &Path) {
             format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name}\nHidden=true\n"),
         );
     }
+    // GNOME locks in its shell, and unlocking asks GDM, which doesn't know this session: the
+    // password would never be accepted. So the session never counts as idle (as while a video
+    // plays); started by gnome-session once its session manager is up.
+    let _ = std::fs::write(
+        auto.join("meshvpn-no-idle.desktop"),
+        "[Desktop Entry]\nType=Application\nName=meshvpn: no screen lock\n\
+         Exec=gnome-session-inhibit --inhibit idle --inhibit-only --app-id meshvpn --reason \"meshvpn desktop\"\n\
+         TryExec=gnome-session-inhibit\nOnlyShowIn=GNOME;Unity;\nNoDisplay=true\nX-GNOME-AutoRestart=true\n",
+    );
+}
+
+/// GNOME's screen lock can't be unlocked in a session GDM didn't start (it asks GDM for the
+/// password), and GNOME locks again on the next start once it was locked. For this session
+/// only: the lock disabled as the defaults of its two settings (the user's own value, if set,
+/// and the user's logins at the machine stay as they are). Returns the directory for
+/// GSETTINGS_SCHEMA_DIR.
+fn gnome_no_lock(dir: &Path) -> Option<PathBuf> {
+    // The lock it remembers from an earlier start (GNOME restores it: a gray screen).
+    if let Ok(rd) = std::fs::read_dir(dir.join("run/gnome-shell")) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path().join("screenShield.locked"));
+        }
+    }
+    let schemas = ["/usr/share/glib-2.0/schemas", "/usr/local/share/glib-2.0/schemas"]
+        .into_iter()
+        .map(Path::new)
+        .find(|d| d.join("org.gnome.desktop.lockdown.gschema.xml").is_file())?;
+    let src = dir.join("gsettings-src");
+    let out = dir.join("gsettings");
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).ok()?;
+    std::fs::create_dir_all(&out).ok()?;
+    for f in [
+        "org.gnome.desktop.lockdown.gschema.xml",
+        "org.gnome.desktop.screensaver.gschema.xml",
+        "org.gnome.desktop.enums.xml",
+    ] {
+        let from = schemas.join(f);
+        if from.is_file() {
+            std::fs::copy(&from, src.join(f)).ok()?;
+        }
+    }
+    std::fs::write(
+        src.join("90_meshvpn.gschema.override"),
+        "[org.gnome.desktop.lockdown]\ndisable-lock-screen=true\n\n[org.gnome.desktop.screensaver]\nlock-enabled=false\n",
+    )
+    .ok()?;
+    let ok = std::process::Command::new("glib-compile-schemas")
+        .arg("--targetdir")
+        .arg(&out)
+        .arg(&src)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then_some(out)
 }
 
 /// First start of Xfce for this user: the default panel without asking, no compositing

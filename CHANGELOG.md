@@ -8,6 +8,21 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.28] - 2026-12-10
+
+### Fixed
+
+- GNOME as the machine's own desktop locked its screen, and the lock never accepted the
+  password (unlocking asks GDM, which doesn't know a session meshvpn started); once locked, it
+  locked again on every start. meshvpn's GNOME sessions have the screen lock switched off (as the
+  default of GNOME's own setting, for that session only) and don't count as idle. The user's
+  logins at the machine keep their lock.
+
+### Changed
+
+- README and tutorial: the machine's own desktop (`sudo meshvpn desktop setup --desktop system`)
+  is the recommended way to use the remote desktop.
+
 ## [0.34.27] - 2026-12-09
 
 ### Added

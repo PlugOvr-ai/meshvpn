@@ -284,7 +284,16 @@ In the browser:
   panel or the desktop are uploaded.
 * The desktop always has the size of the browser window, and **sessions keep running** when you close the tab.
 
-**A full desktop with Xfce:** the built-in desktop shows one application at a time. For a classic desktop with an
+**Recommended on machines with a desktop (Ubuntu, Raspberry Pi OS, ...):** run once on the machine
+
+```sh
+sudo meshvpn desktop setup --desktop system
+```
+
+From then on `meshvpn desktop <node>` opens the machine's usual desktop (GNOME on Ubuntu) in a session of its own,
+without a monitor and without anyone logged in there. This is the preferred way to use the remote desktop.
+
+**A full desktop with Xfce** (containers and servers without a desktop): the built-in desktop shows one application at a time. For a classic desktop with an
 applications menu, a task bar and a file manager, install Xfce on the node once (needs root, about 300 MB):
 
 ```sh

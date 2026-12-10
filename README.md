@@ -459,6 +459,19 @@ meshvpn desktop gpu-box            # prints a link to gpu-box's desktop (--open:
 meshvpn desktop gpu-box -u ubuntu  # as another account
 ```
 
+> **Recommended: the machine's own desktop.** On a machine with a desktop installed (Ubuntu with GNOME, Raspberry Pi
+> OS, KDE, ...) run this once on that machine:
+>
+> ```sh
+> sudo meshvpn desktop setup --desktop system
+> ```
+>
+> From then on `meshvpn desktop <node>` opens its usual desktop (GNOME with dock and top bar on Ubuntu) in a session
+> of its own: **no monitor, no login screen, nobody logged in at the machine**, and it keeps running when you close
+> the tab. This is the preferred way to use the remote desktop. `--screen` (sharing the monitor's session) is only for
+> when you need exactly what someone sees at the machine. Machines without a desktop (containers, servers): see
+> Xfce below, or the built-in minimal desktop that works without installing anything.
+
 Works on machines **without any X server or desktop**, typically containers: meshvpn brings a small, fully static
 X server (its *desktop bundle*, about 5 MB, built in our CI and published with each release) and does everything else
 itself: window manager, screen transfer (only what changed: sharp PNG for text and UI, JPEG for photos and video), mouse,
@@ -489,13 +502,14 @@ applications you want to run.
   runs on the system's Xvfb with Mesa's software rendering (installed with it): fine for office work, slower than the
   others. Screen lockers don't start in Xfce and MATE sessions (they would lock a desktop only a browser shows);
   Cinnamon starts its own, so an idle Cinnamon session can lock and then needs the account's password.
-* **The machine's own desktop** (GNOME on Ubuntu, the Raspberry Pi desktop, KDE, ...): meshvpn starts the X11
+* **The machine's own desktop (recommended, see above)** (GNOME on Ubuntu, the Raspberry Pi desktop, KDE, ...): meshvpn starts the X11
   session the display manager offers (`/usr/share/xsessions`) on a screen of its own - no monitor, no login screen,
   nobody needs to be logged in at the machine. `meshvpn desktop <node>` picks it by default when the node has one
   (unless the node chose another desktop with `setup --desktop`); `--session system` asks for it.
   `sudo meshvpn desktop setup --desktop system` makes it the node's choice and installs what GNOME or KDE need for
   this (the system's Xvfb and Mesa: they draw with OpenGL, here on the CPU). Wayland-only desktops (GNOME 48 and
-  later without an Xorg session, labwc) can't run on a virtual screen: Xfce or the built-in desktop then.
+  later without an Xorg session, labwc) can't run on a virtual screen: Xfce or the built-in desktop then. GNOME's
+  screen lock is off in these sessions (unlocking it asks GDM, which doesn't know them); logins at the machine keep it.
 * **Xfce or MATE without root,** for example in a Docker image where you aren't root:
   `curl -fsSL .../install.sh | sh -s -- --user --desktop xfce join mesh1-...` (or `--desktop mate`; or `sh
   meshvpn-full-<arch>.run [--desktop mate] join mesh1-...` from the release, for machines without internet). Without a
