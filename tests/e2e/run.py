@@ -2860,14 +2860,13 @@ def test_desktop_system(lab):
     """setup --desktop system on Ubuntu 24.04: its own desktop ("Ubuntu on Xorg", GNOME, from
     /usr/share/xsessions) on the system's Xvfb that setup installs; typing into its terminal. A container
     has no logind or UPower, which a real machine has: the system bus is started here, systemd's leftover
-    seats directory removed (GNOME Shell would ask logind), and the two GNOME parts needing them dropped."""
+    seats directory removed (GNOME Shell would ask logind). GNOME's power daemon crashes without UPower
+    (as on machines that mask it): meshvpn leaves it out of its sessions, so this checks that too."""
     prepare = (
         "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
         "python3 procps dbus ubuntu-session gnome-shell gnome-terminal gnome-shell-extension-ubuntu-dock >/dev/null "
         "&& useradd -m -s /bin/bash agent && mkdir -p /run/dbus && dbus-daemon --system --fork "
         "&& rm -rf /run/systemd/seats "
-        "&& sed -i 's/org.gnome.SettingsDaemon.Power;//' /usr/share/gnome-session/sessions/ubuntu.session "
-        "&& echo Hidden=true >> /etc/xdg/autostart/org.gnome.SettingsDaemon.UsbProtection.desktop "
         "&& test -f /usr/share/xsessions/ubuntu-xorg.desktop"
     )
     desktop_from_packages(lab, "system", "gnome-shell", "gnome-terminal", prepare=prepare, image="ubuntu:24.04")

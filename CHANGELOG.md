@@ -8,6 +8,13 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.29] - 2026-12-10
+
+### Fixed
+- The machine's own desktop (GNOME) on machines without UPower (masked, as on some Jetson images): GNOME's
+  power daemon crashed there and GNOME gave up with "Oh no! Something has gone wrong". meshvpn's sessions now
+  run without GNOME's power and USB-protection parts; suspend and the battery stay with the machine's own login.
+
 ## [0.34.28] - 2026-12-10
 
 ### Fixed

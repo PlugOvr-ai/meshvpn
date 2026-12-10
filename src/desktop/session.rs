@@ -800,6 +800,7 @@ pub fn run(want: &str) -> Result<()> {
             if mode == Mode::System
                 && system_session().is_some_and(|s| s.exec.contains("gnome-session") || s.exec.contains("gnome-shell"))
             {
+                gnome_without_power(&dir);
                 match gnome_no_lock(&dir) {
                     Some(d) => v.push(("GSETTINGS_SCHEMA_DIR", d.to_string_lossy().into_owned())),
                     None => warn!("GNOME's screen lock stays on (glib-compile-schemas or its schemas missing)"),
@@ -1259,6 +1260,52 @@ fn no_screen_lock(dir: &Path) {
          Exec=gnome-session-inhibit --inhibit idle --inhibit-only --app-id meshvpn --reason \"meshvpn desktop\"\n\
          TryExec=gnome-session-inhibit\nOnlyShowIn=GNOME;Unity;\nNoDisplay=true\nX-GNOME-AutoRestart=true\n",
     );
+}
+
+/// GNOME parts that belong to the machine's own login, not to a session on a virtual screen:
+/// power (suspend on idle, the battery; it crashes without UPower, which some machines mask,
+/// and gnome-session then gives up: "Oh no! Something has gone wrong") and the USB protection.
+/// For this session only: hidden through its own autostart directory and dropped from the
+/// required components of copies of the session files, found first through XDG_CONFIG_DIRS.
+fn gnome_without_power(dir: &Path) {
+    const DROP: [&str; 2] = [
+        "org.gnome.SettingsDaemon.Power",
+        "org.gnome.SettingsDaemon.UsbProtection",
+    ];
+    let auto = dir.join("xdg/autostart");
+    let _ = std::fs::create_dir_all(&auto);
+    for name in DROP {
+        let _ = std::fs::write(
+            auto.join(format!("{name}.desktop")),
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\nHidden=true\n"),
+        );
+    }
+    let out = dir.join("xdg/gnome-session/sessions");
+    let _ = std::fs::create_dir_all(&out);
+    for src in ["/usr/share/gnome-session/sessions", "/etc/xdg/gnome-session/sessions"] {
+        let Ok(rd) = std::fs::read_dir(src) else { continue };
+        for e in rd.flatten() {
+            let Ok(text) = std::fs::read_to_string(e.path()) else {
+                continue;
+            };
+            let _ = std::fs::write(out.join(e.file_name()), session_without(&text, &DROP));
+        }
+    }
+}
+
+/// A gnome-session file with `drop` taken out of its RequiredComponents.
+fn session_without(text: &str, drop: &[&str]) -> String {
+    text.lines()
+        .map(|l| match l.strip_prefix("RequiredComponents=") {
+            Some(list) => {
+                let kept: Vec<&str> = list.split(';').filter(|c| !c.is_empty() && !drop.contains(c)).collect();
+                format!("RequiredComponents={};", kept.join(";"))
+            }
+            None => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
 }
 
 /// GNOME's screen lock can't be unlocked in a session GDM didn't start (it asks GDM for the
@@ -3564,6 +3611,16 @@ fn parse_desktop_entry(text: &str) -> Option<App> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_file_without_power() {
+        let text = "[GNOME Session]\nName=Ubuntu\nRequiredComponents=org.gnome.Shell;org.gnome.SettingsDaemon.Power;org.gnome.SettingsDaemon.Color;\n";
+        let out = session_without(text, &["org.gnome.SettingsDaemon.Power"]);
+        assert_eq!(
+            out,
+            "[GNOME Session]\nName=Ubuntu\nRequiredComponents=org.gnome.Shell;org.gnome.SettingsDaemon.Color;\n"
+        );
+    }
 
     #[test]
     fn xsessions() {
