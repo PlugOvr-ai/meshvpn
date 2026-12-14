@@ -1709,6 +1709,29 @@ def test_exec_cp(lab):
     check(sums[0] == sums[1], "download with progress corrupted")
     p = ctl.mv("cp ./big.bin g2:/home/agent/big2/", user="agent", ok=False)
     check(p.returncode == 0 and "\r" not in p.stderr and "MB in" not in p.stderr, f"progress without a terminal: {p.stderr!r}")
+    # Breaks: the connection lost mid-file (ssh killed) is picked up again by itself; the whole
+    # command killed leaves a partial file that the same command continues; finished files are
+    # skipped. Both directions.
+    ctl.sh("head -c 800000000 /dev/urandom > huge.bin && mkdir -p tree/sub && echo a > tree/sub/a.txt "
+           "&& cp huge.bin tree/sub/", user="agent")
+    want = ctl.sh("sha256sum < huge.bin", user="agent")
+    out = ctl.sh("meshvpn cp ./huge.bin g1:/home/agent/r/ 2>&1 & sleep 1.5; pkill -x ssh; wait", user="agent")
+    check("connection lost" in out and "copied on 1/1" in out, f"no reconnect: {out[-600:]!r}")
+    check(g1.sh("sha256sum < /home/agent/r/huge.bin") == want, "upload after a reconnect corrupted")
+    ctl.sh("timeout -s KILL 1.5 meshvpn cp ./tree g2:/home/agent/r/ || true; pkill -x ssh || true", user="agent")
+    part = g2.sh("ls -a /home/agent/r/tree/sub/ 2>/dev/null || true")
+    check(".meshvpn-part" in part, f"no partial file after a killed copy: {part!r}")
+    ctl.mv("cp ./tree g2:/home/agent/r/", user="agent")
+    check(g2.sh("sha256sum < /home/agent/r/tree/sub/huge.bin") == want, "continued upload corrupted")
+    check(".meshvpn-part" not in g2.sh("ls -a /home/agent/r/tree/sub/"), "partial file left behind")
+    out = ctl.sh("script -qec 'meshvpn cp ./tree g2:/home/agent/r/' /dev/null", user="agent")
+    check(" MB in" not in out and "800.0 MB was there already" in out and "copied on 1/1" in out,
+          f"finished files sent again: {out[-400:]!r}")
+    ctl.sh("timeout -s KILL 1.5 meshvpn cp g2:/home/agent/r/tree ./down || true; pkill -x ssh || true", user="agent")
+    out = ctl.sh("meshvpn cp g2:/home/agent/r/tree ./down 2>&1 & sleep 1; pkill -x ssh; wait", user="agent")
+    check("copied on 1/1" in out, f"download after breaks: {out[-600:]!r}")
+    check(ctl.sh("sha256sum < down/tree/sub/huge.bin; cat down/tree/sub/a.txt", user="agent") == want + "a\n",
+          "continued download corrupted")
 
 
 @test

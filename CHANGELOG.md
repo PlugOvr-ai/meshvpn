@@ -8,6 +8,15 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.30] - 2026-12-14
+
+### Changed
+- `meshvpn cp` survives breaks: after a lost connection it reconnects by itself and continues; run again,
+  it skips the files that are already there (same size and time) and continues big files (16 MB and more)
+  where they stopped, in both directions. `--timeout` is now the time without progress before giving up
+  (600 s), no longer the whole copy's time, which ended long copies after an hour. The summary says what
+  was sent and what was there already. The other side needs nothing new (shell, find, stat, tar, tail).
+
 ## [0.34.29] - 2026-12-10
 
 ### Fixed

@@ -268,7 +268,7 @@ fn call(dir: &Path, name: &str, args: &Value) -> Result<Value> {
             let (st, nodes) = targets(dir, args, true)?;
             let results = agent::upload(
                 &nodes,
-                &remote(&st, args, 3600),
+                &remote(&st, args, 600),
                 &strings(args, "sources"),
                 text(args, "dest_dir")?,
                 None,
@@ -279,7 +279,7 @@ fn call(dir: &Path, name: &str, args: &Value) -> Result<Value> {
             let (st, nodes) = targets(dir, args, true)?;
             let results = agent::download(
                 &nodes,
-                &remote(&st, args, 3600),
+                &remote(&st, args, 600),
                 text(args, "source")?,
                 text(args, "dest_dir")?,
                 None,

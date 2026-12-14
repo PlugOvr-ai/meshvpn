@@ -232,14 +232,17 @@ enum Cmd {
         online: bool,
     },
     /// Copy files to or from nodes, e.g. `meshvpn cp ./data tag:gpu:/srv/` or
-    /// `meshvpn cp node1:/var/log/train.log ./logs`. The destination is a directory.
+    /// `meshvpn cp node1:/var/log/train.log ./logs`. The destination is a directory. After a
+    /// break it reconnects and continues; files already there are skipped, and big files
+    /// continue where they stopped (also when the same command is run again).
     Cp {
         /// Sources, then the destination. Remote: node:/path, tag:<tag>:/path, all:/path.
         #[arg(required = true, num_args = 2..)]
         paths: Vec<String>,
         #[arg(long, short)]
         user: Option<String>,
-        #[arg(long, default_value_t = 3600)]
+        /// Give up after this many seconds in which nothing came through.
+        #[arg(long, default_value_t = 600)]
         timeout: u64,
         #[arg(long)]
         online: bool,

@@ -17,6 +17,10 @@ use crate::control::{self, Request, Response};
 use crate::node::Status;
 use crate::proto::{Inventory, Lease, ObjectAd, Perf};
 
+#[path = "agent_cp.rs"]
+mod cp;
+pub use cp::{download, upload};
+
 /// One node as agents see it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NodeView {
@@ -263,7 +267,9 @@ impl Remote {
         }
         let mut c = Command::new("ssh");
         c.args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"])
-            .args(["-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]);
+            .args(["-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"])
+            // A connection that died without a word (Wi-Fi gone, laptop asleep) ends within a minute.
+            .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
         if let Some(path) = control {
             c.arg("-S").arg(path).args(["-o", "ControlMaster=no"]);
         }
@@ -513,28 +519,12 @@ pub fn exec(targets: &[NodeView], remote: &Remote, command: &[String]) -> Vec<Ru
     })
 }
 
-const SIZE_MARK: &str = "meshvpn-size";
-
-/// About what `tar -cf` makes of a path: a 512-byte header per entry, contents padded to 512.
-fn tar_size(p: &Path) -> u64 {
-    let Ok(m) = std::fs::symlink_metadata(p) else {
-        return 0;
-    };
-    let mut n = 512;
-    if m.is_file() {
-        n += m.len().div_ceil(512) * 512;
-    } else if m.is_dir()
-        && let Ok(rd) = std::fs::read_dir(p)
-    {
-        n += rd.flatten().map(|e| tar_size(&e.path())).sum::<u64>();
-    }
-    n
-}
-
 /// A progress bar on stderr for `meshvpn cp`: bytes through all transfers against the expected
 /// total, the rate over the last seconds and the time left.
 pub struct Progress {
     done: Arc<AtomicU64>,
+    /// Of `done`: what was there already (an earlier copy), not sent now.
+    there: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -548,9 +538,10 @@ impl Progress {
             return None;
         }
         let done = Arc::new(AtomicU64::new(0));
+        let there = Arc::new(AtomicU64::new(0));
         let total = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (d, t, s) = (done.clone(), total.clone(), stop.clone());
+        let (d, th, t, s) = (done.clone(), there.clone(), total.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let started = Instant::now();
             let mut samples: std::collections::VecDeque<(Instant, u64)> = [(started, 0)].into();
@@ -558,27 +549,39 @@ impl Progress {
                 std::thread::sleep(Duration::from_millis(200));
                 let now = Instant::now();
                 let done = d.load(Ordering::Relaxed);
-                samples.push_back((now, done));
+                let sent = done.saturating_sub(th.load(Ordering::Relaxed));
+                samples.push_back((now, sent));
                 while samples.len() > 2 && now - samples[0].0 > Duration::from_secs(3) {
                     samples.pop_front();
                 }
                 let (t0, b0) = samples[0];
                 let secs = (now - t0).as_secs_f64();
-                let rate = if secs > 0.1 { (done - b0) as f64 / secs } else { 0.0 };
+                let rate = if secs > 0.1 {
+                    sent.saturating_sub(b0) as f64 / secs
+                } else {
+                    0.0
+                };
                 let line = progress_line(&label, done, t.load(Ordering::Relaxed), rate, started.elapsed());
                 eprint!("\r\x1b[K{line}");
             }
-            let done = d.load(Ordering::Relaxed);
+            let there = th.load(Ordering::Relaxed);
+            let sent = d.load(Ordering::Relaxed).saturating_sub(there);
             let secs = started.elapsed().as_secs_f64().max(0.001);
+            let skipped = if there > 0 {
+                format!(", {} was there already", human_bytes(there as f64))
+            } else {
+                String::new()
+            };
             eprintln!(
-                "\r\x1b[K{label}: {} in {} ({}/s)",
-                human_bytes(done as f64),
+                "\r\x1b[K{label}: {} in {} ({}/s){skipped}",
+                human_bytes(sent as f64),
                 clock(secs.round() as u64),
-                human_bytes(done as f64 / secs)
+                human_bytes(sent as f64 / secs)
             );
         });
         Some(Progress {
             done,
+            there,
             total,
             stop,
             thread: Some(thread),
@@ -588,13 +591,6 @@ impl Progress {
     pub fn add_total(&self, n: u64) {
         self.total.fetch_add(n, Ordering::Relaxed);
     }
-
-    fn count<R: Read>(&self, inner: R) -> Counting<R> {
-        Counting {
-            inner,
-            n: self.done.clone(),
-        }
-    }
 }
 
 impl Drop for Progress {
@@ -603,19 +599,6 @@ impl Drop for Progress {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-    }
-}
-
-struct Counting<R> {
-    inner: R,
-    n: Arc<AtomicU64>,
-}
-
-impl<R: Read> Read for Counting<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let k = self.inner.read(buf)?;
-        self.n.fetch_add(k as u64, Ordering::Relaxed);
-        Ok(k)
     }
 }
 
@@ -713,161 +696,6 @@ fn split_path(p: &str) -> (String, String) {
         .map(|x| x.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".".into());
     (parent, name)
-}
-
-/// Copies local `sources` into directory `dest` on every target (tar over ssh, so
-/// directories, permissions and many small files work well).
-pub fn upload(
-    targets: &[NodeView],
-    remote: &Remote,
-    sources: &[String],
-    dest: &str,
-    progress: Option<&Progress>,
-) -> Result<Vec<RunResult>> {
-    for s in sources {
-        if !Path::new(s).exists() {
-            bail!("{s}: no such file or directory");
-        }
-    }
-    if let Some(p) = progress {
-        p.add_total(sources.iter().map(|s| tar_size(Path::new(s))).sum::<u64>() * targets.len() as u64);
-    }
-    let script = format!("mkdir -p {d} && tar -C {d} -xf -", d = sh_quote(dest));
-    Ok(parallel(targets, |n| {
-        let mut tar = Command::new("tar");
-        tar.arg("-cf").arg("-");
-        for s in sources {
-            let (parent, name) = split_path(s);
-            // A name that starts with `-` would be an option to tar (and some of them run
-            // commands): as `./-name` it is a file.
-            let name = if name.starts_with('-') {
-                format!("./{name}")
-            } else {
-                name
-            };
-            tar.arg("-C").arg(parent).arg(name);
-        }
-        let child = tar.stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-        match child {
-            Ok(mut tar) => {
-                let out = tar.stdout.take().unwrap();
-                let input: Box<dyn Read + Send> = match progress {
-                    Some(p) => Box::new(p.count(out)),
-                    None => Box::new(out),
-                };
-                let r = run_one(&n.name, remote.command(n, &script), Some(input), remote.timeout);
-                let _ = tar.wait();
-                r
-            }
-            Err(e) => RunResult {
-                node: n.name.clone(),
-                ok: false,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: format!("tar: {e}"),
-                duration_ms: 0,
-            },
-        }
-    }))
-}
-
-/// Copies `source` from every target into local directory `dest` (into `dest/<node>/` when
-/// there are several targets).
-pub fn download(
-    targets: &[NodeView],
-    remote: &Remote,
-    source: &str,
-    dest: &str,
-    progress: Option<&Progress>,
-) -> Result<Vec<RunResult>> {
-    let (parent, name) = split_path(source);
-    // The size first (on stderr, for the progress bar; du -k works on Linux and macOS).
-    let script = format!(
-        "printf '{SIZE_MARK} %s\\n' \"$(cd {p} 2>/dev/null && du -sk {n} 2>/dev/null | cut -f1)\" >&2; tar -C {p} -cf - {n}",
-        p = sh_quote(&parent),
-        n = sh_quote(&name)
-    );
-    let several = targets.len() > 1;
-    Ok(parallel(targets, |n| {
-        let dir = if several {
-            format!("{dest}/{}", n.name)
-        } else {
-            dest.to_string()
-        };
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return RunResult {
-                node: n.name.clone(),
-                ok: false,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: format!("{dir}: {e}"),
-                duration_ms: 0,
-            };
-        }
-        let mut fetch = remote.command(n, &script);
-        fetch.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let started = Instant::now();
-        let result = (|| -> Result<RunResult> {
-            let mut child = fetch.spawn()?;
-            let out = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
-            let err = child.stderr.take();
-            let total = progress.map(|p| p.total.clone());
-            let remote_err = std::thread::spawn(move || {
-                let mut s = String::new();
-                if let Some(e) = err {
-                    let mut e = std::io::BufReader::new(e);
-                    let mut first = String::new();
-                    let _ = std::io::BufRead::read_line(&mut e, &mut first);
-                    match first.strip_prefix(SIZE_MARK) {
-                        Some(kb) => {
-                            if let (Some(t), Ok(kb)) = (&total, kb.trim().parse::<u64>()) {
-                                t.fetch_add(kb * 1024, Ordering::Relaxed);
-                            }
-                        }
-                        None => s = first,
-                    }
-                    let _ = e.by_ref().take(MAX_OUTPUT as u64).read_to_string(&mut s);
-                    let _ = std::io::copy(&mut e, &mut std::io::sink());
-                }
-                s
-            });
-            let out: Box<dyn Read + Send> = match progress {
-                Some(p) => Box::new(p.count(out)),
-                None => Box::new(out),
-            };
-            // Unpacked here rather than by the system tar: nothing outside `dir`, and no owners or
-            // setuid bits from the other node, also when this runs as root.
-            let mut archive = tar::Archive::new(out);
-            archive.set_preserve_permissions(false);
-            archive.set_preserve_ownerships(false);
-            archive.set_unpack_xattrs(false);
-            let unpacked = archive.unpack(&dir);
-            let mut out = archive.into_inner();
-            let _ = std::io::copy(&mut out, &mut std::io::sink());
-            let fetched = child.wait()?;
-            let remote_err = remote_err.join().unwrap_or_default();
-            let ok = fetched.success() && unpacked.is_ok();
-            Ok(RunResult {
-                node: n.name.clone(),
-                ok,
-                exit_code: fetched.code(),
-                stdout: String::new(),
-                stderr: match unpacked {
-                    Ok(()) => remote_err,
-                    Err(e) => format!("{remote_err}unpacking: {e}"),
-                },
-                duration_ms: started.elapsed().as_millis() as u64,
-            })
-        })();
-        result.unwrap_or_else(|e| RunResult {
-            node: n.name.clone(),
-            ok: false,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: e.to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-        })
-    }))
 }
 
 pub fn print_results(results: &[RunResult], show_output: bool) {
@@ -1169,16 +997,5 @@ mod progress_tests {
         assert!(l.contains(" 99%") && l.contains("-:-- left"), "{l}");
         let l = progress_line("x", 2048, 0, 1024.0, Duration::from_secs(65));
         assert!(l.contains("2.0 kB") && l.contains("1:05"), "{l}");
-    }
-
-    #[test]
-    fn tar_size_counts_headers_and_padding() {
-        let d = std::env::temp_dir().join(format!("meshvpn-tarsize-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("sub")).unwrap();
-        std::fs::write(d.join("a"), vec![0u8; 1000]).unwrap();
-        std::fs::write(d.join("sub/b"), b"x").unwrap();
-        // dir + sub + a (512 + 1024) + b (512 + 512)
-        assert_eq!(tar_size(&d), 512 + 512 + 1536 + 1024);
-        std::fs::remove_dir_all(&d).unwrap();
     }
 }
