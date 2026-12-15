@@ -463,7 +463,7 @@ meshvpn desktop gpu-box -u ubuntu  # as another account
 > OS, KDE, ...) run this once on that machine:
 >
 > ```sh
-> sudo meshvpn desktop setup --desktop system
+> sudo meshvpn desktop setup system
 > ```
 >
 > From then on `meshvpn desktop <node>` opens its usual desktop (GNOME with dock and top bar on Ubuntu) in a session
@@ -493,7 +493,7 @@ applications you want to run.
 * **First use** downloads the bundle by itself; on machines without internet copy `meshvpn-desktop-<arch>.tar.gz` from
   the release and run `meshvpn desktop setup --from <file>` (also handy in a Dockerfile).
 * Apps get a UTF-8 locale and the bundled DejaVu fonts if the image has none. Not yet: sound. GPU: see `setup --gpu` below.
-* **A full desktop: Xfce, MATE or Cinnamon.** `sudo meshvpn desktop setup --desktop mate` on the node (or `xfce`,
+* **A full desktop: Xfce, MATE or Cinnamon.** `sudo meshvpn desktop setup mate` on the node (or `xfce`,
   `cinnamon`; also at install time: `install.sh --desktop mate`) installs it with the system's package manager (apt,
   dnf, zypper; Xfce and MATE also apk) and makes it the node's choice: from then on `meshvpn desktop <node>` opens it,
   with its panel, applications menu, file manager and terminal. The tabs in the browser bar follow its windows; logging
@@ -505,8 +505,8 @@ applications you want to run.
 * **The machine's own desktop (recommended, see above)** (GNOME on Ubuntu, the Raspberry Pi desktop, KDE, ...): meshvpn starts the X11
   session the display manager offers (`/usr/share/xsessions`) on a screen of its own - no monitor, no login screen,
   nobody needs to be logged in at the machine. `meshvpn desktop <node>` picks it by default when the node has one
-  (unless the node chose another desktop with `setup --desktop`); `--session system` asks for it.
-  `sudo meshvpn desktop setup --desktop system` makes it the node's choice and installs what GNOME or KDE need for
+  (unless the node chose another desktop with `meshvpn desktop setup`); `--session system` asks for it.
+  `sudo meshvpn desktop setup system` makes it the node's choice and installs what GNOME or KDE need for
   this (the system's Xvfb and Mesa: they draw with OpenGL, here on the CPU). Wayland-only desktops (GNOME 48 and
   later without an Xorg session, labwc) can't run on a virtual screen: Xfce or the built-in desktop then. GNOME's
   screen lock is off in these sessions (unlocking it asks GDM, which doesn't know them); logins at the machine keep it.

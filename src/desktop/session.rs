@@ -254,7 +254,7 @@ impl Mode {
 }
 
 /// The desktops meshvpn can run, in the order "auto" tries them (after the one chosen with
-/// `meshvpn desktop setup --desktop`).
+/// `meshvpn desktop setup <desktop>`).
 pub const DESKTOPS: [&str; 4] = ["system", "xfce", "mate", "cinnamon"];
 
 /// An X11 desktop of the machine, as its display manager offers it (/usr/share/xsessions).
@@ -464,18 +464,18 @@ pub fn resolve_mode(want: &str) -> Result<Mode> {
             match system_session() {
                 Some(s) => bail!(
                     "{} draws with OpenGL and needs the system's Xvfb - install it with `sudo meshvpn desktop setup \
-                     --desktop system` there",
+                     system` there",
                     s.label
                 ),
                 None => bail!(
                     "this machine has no X11 desktop meshvpn can start (none in /usr/share/xsessions; Wayland-only \
-                     desktops can't run on a virtual screen) - use Xfce (`sudo meshvpn desktop setup --desktop xfce`) \
+                     desktops can't run on a virtual screen) - use Xfce (`sudo meshvpn desktop setup xfce`) \
                      or the built-in desktop (--plain)"
                 ),
             }
         }
         bail!(
-            "{} is not installed on this machine - install it with `sudo meshvpn desktop setup --desktop {}` \
+            "{} is not installed on this machine - install it with `sudo meshvpn desktop setup {}` \
              there (Xfce or MATE without root: install.sh --user --desktop xfce|mate), or use the built-in desktop (--plain)",
             m.label(),
             m.name()

@@ -8,6 +8,16 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.31] - 2026-12-15
+
+### Changed
+- `meshvpn desktop setup system` (or `xfce`, `mate`, `cinnamon`): the desktop is a plain argument now. The earlier
+  `--desktop NAME` and `--xfce` still work.
+
+### Fixed
+- WebGL (web maps, 3D viewers) in the packed desktop's Chromium: it was started with the GPU switched off, which
+  left it without WebGL at all; now it uses Chrome's own software renderer when there is no GPU.
+
 ## [0.34.30] - 2026-12-14
 
 ### Changed

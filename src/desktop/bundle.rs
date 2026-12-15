@@ -26,7 +26,7 @@ impl Bundle {
 
 const SYSTEM: &str = "/var/lib/meshvpn/desktop";
 
-/// Where `meshvpn desktop setup --desktop` notes the machine's choice.
+/// Where `meshvpn desktop setup <desktop>` notes the machine's choice.
 pub const DEFAULT_FILE: &str = "/var/lib/meshvpn/desktop/default-session";
 
 /// The desktop chosen when the packed desktop was installed without root (desktop/run-header.sh).
@@ -353,7 +353,7 @@ pub fn install_login_entry() -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// `meshvpn desktop setup --desktop NAME`: a desktop from the system's package manager (Xfce,
+/// `meshvpn desktop setup NAME`: a desktop from the system's package manager (Xfce,
 /// MATE or Cinnamon) instead of the built-in minimal one, and the machine's choice for
 /// `meshvpn desktop <node>` from then on. Lean: the desktop, a terminal and D-Bus; no display
 /// manager. Cinnamon draws with OpenGL: it also gets the system's Xvfb and Mesa (on the CPU).
@@ -447,7 +447,7 @@ pub fn install_desktop(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `meshvpn desktop setup --desktop system`: the machine's own desktop (its X11 session) as its
+/// `meshvpn desktop setup system`: the machine's own desktop (its X11 session) as its
 /// choice; for one that draws with OpenGL (GNOME) the system's Xvfb and Mesa, if missing.
 fn use_system_desktop() -> Result<()> {
     #[cfg(not(unix))]

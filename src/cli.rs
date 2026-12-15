@@ -314,7 +314,7 @@ enum Cmd {
         #[arg(long, hide = true)]
         no_browser: bool,
         /// Which desktop: system (the node's own, e.g. GNOME), xfce, mate or cinnamon (installed on
-        /// the node with `meshvpn desktop setup --desktop`), or plain (meshvpn's built-in minimal
+        /// the node with `meshvpn desktop setup <desktop>`), or plain (meshvpn's built-in minimal
         /// one). Default: the node's choice.
         #[arg(long, value_parser = ["system", "xfce", "mate", "cinnamon", "plain"], conflicts_with_all = ["xfce", "plain", "screen"])]
         session: Option<String>,
@@ -563,16 +563,20 @@ enum DesktopCmd {
     /// Install the desktop components on this machine (a static X server, keyboard layouts,
     /// fonts; about 5 MB). Happens by itself on first use if the machine has internet.
     Setup {
+        /// The desktop this machine offers (needs root): system, the machine's own desktop (e.g.
+        /// GNOME; installs only what it needs to run on a virtual screen; recommended), or xfce,
+        /// mate or cinnamon from the system's package manager. It becomes this machine's choice
+        /// for `meshvpn desktop`.
+        #[arg(value_name = "DESKTOP", value_parser = ["system", "xfce", "mate", "cinnamon"])]
+        which: Option<String>,
         /// Install from a downloaded meshvpn-desktop-<arch>.tar.gz (machines without internet).
         #[arg(long)]
         from: Option<PathBuf>,
-        /// Also install a desktop with the system's package manager (needs root): xfce, mate or
-        /// cinnamon; or system: the machine's own desktop (e.g. GNOME; installs only what it needs
-        /// to run on a virtual screen). It becomes this machine's choice for `meshvpn desktop`.
-        #[arg(long, value_parser = ["system", "xfce", "mate", "cinnamon"])]
+        /// The desktop as an option (the earlier spelling).
+        #[arg(long, hide = true, conflicts_with = "which", value_parser = ["system", "xfce", "mate", "cinnamon"])]
         desktop: Option<String>,
-        /// Same as --desktop xfce.
-        #[arg(long, conflicts_with = "desktop")]
+        /// Same as `setup xfce` (the earlier spelling).
+        #[arg(long, hide = true, conflicts_with_all = ["desktop", "which"])]
         xfce: bool,
         /// Also install the GPU support (needs root): 3D programs render on the GPU (VirtualGL),
         /// and the GPU encodes the picture for the browser (H.264 with NVENC or VA-API).
@@ -2086,8 +2090,9 @@ fn real_main(cli: Cli) -> Result<i32> {
             screen,
         } => match cmd {
             Some(DesktopCmd::Setup {
+                which,
                 from,
-                desktop: which,
+                desktop,
                 xfce,
                 gpu,
                 login,
@@ -2117,7 +2122,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                         },
                     );
                 }
-                if let Some(name) = which.or(xfce.then(|| "xfce".to_string())) {
+                if let Some(name) = which.or(desktop).or(xfce.then(|| "xfce".to_string())) {
                     desktop::bundle::install_desktop(&name)?;
                     say(
                         json,

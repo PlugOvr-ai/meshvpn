@@ -250,7 +250,7 @@ if [ -n "$PROXY" ]; then
 fi
 say "Installed $("$BIN_DIR/meshvpn" --version) to $BIN_DIR/meshvpn"
 if [ -n "$DESKTOP" ]; then
-    $SUDO "$BIN_DIR/meshvpn" desktop setup --desktop "$DESKTOP" || die "installing the $DESKTOP desktop failed (see above)"
+    $SUDO "$BIN_DIR/meshvpn" desktop setup "$DESKTOP" || die "installing the $DESKTOP desktop failed (see above)"
 fi
 
 if [ -n "$ROOTLESS" ]; then

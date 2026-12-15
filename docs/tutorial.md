@@ -287,7 +287,7 @@ In the browser:
 **Recommended on machines with a desktop (Ubuntu, Raspberry Pi OS, ...):** run once on the machine
 
 ```sh
-sudo meshvpn desktop setup --desktop system
+sudo meshvpn desktop setup system
 ```
 
 From then on `meshvpn desktop <node>` opens the machine's usual desktop (GNOME on Ubuntu) in a session of its own,
@@ -297,7 +297,7 @@ without a monitor and without anyone logged in there. This is the preferred way 
 applications menu, a task bar and a file manager, install Xfce on the node once (needs root, about 300 MB):
 
 ```sh
-sudo meshvpn desktop setup --xfce      # or add xfce4 to the Dockerfile
+sudo meshvpn desktop setup xfce       # or add xfce4 to the Dockerfile
 ```
 
 From then on `meshvpn desktop <node>` opens Xfce. A session that was started before Xfce was installed keeps the

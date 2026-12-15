@@ -22,12 +22,14 @@ let
     fi
     cp -r --no-preserve=mode ${pkgs.chromium}/share/icons $out/share/icons
   '';
+  # No GPU in a session's X server (or only through VirtualGL): Chrome then has WebGL only from its
+  # own software renderer, which since Chrome 137 it uses only when asked to (web maps, 3D viewers).
   browser = pkgs.writeShellScriptBin "chromium" ''
     flags=""
     if [ "$(id -u)" = 0 ] || ! ${pkgs.util-linux}/bin/unshare -Ur true 2>/dev/null; then
         flags="--no-sandbox"
     fi
-    exec ${launcher}/bin/chromium $flags --disable-dev-shm-usage --disable-gpu --no-first-run \
+    exec ${launcher}/bin/chromium $flags --disable-dev-shm-usage --enable-unsafe-swiftshader --no-first-run \
         --no-default-browser-check --password-store=basic "$@"
   '';
   browserAlias = pkgs.writeShellScriptBin "chromium-browser" ''

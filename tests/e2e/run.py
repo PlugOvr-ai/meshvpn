@@ -2549,7 +2549,7 @@ def test_desktop(lab):
 
 @test
 def test_desktop_xfce(lab):
-    """meshvpn desktop setup --xfce, then an Xfce desktop: windows as tabs, typing, persistence, log out."""
+    """meshvpn desktop setup --xfce (the earlier spelling), then an Xfce desktop: windows as tabs, typing, persistence, log out."""
     check(DESKTOP_BUNDLE, "needs --desktop-bundle (build it with desktop/build-bundle.sh)")
     net = lab.network("net")
     hub = lab.node("hub", [net])
@@ -2826,7 +2826,7 @@ def test_desktop_desk(lab):
 
 
 def desktop_from_packages(lab, name, session_cmd, terminal, prepare=None, image=IMAGE):
-    """setup --desktop NAME, then that desktop by default: its session runs, a terminal of it takes typing.
+    """setup NAME, then that desktop by default: its session runs, a terminal of it takes typing.
     prepare: a command run first (the machine's own desktop installed as its distribution does)."""
     check(DESKTOP_BUNDLE, "needs --desktop-bundle (build it with desktop/build-bundle.sh)")
     box = lab.node("box", [lab.network("net")], caps=False, cmd=["sleep", "infinity"], image=image)
@@ -2834,7 +2834,7 @@ def desktop_from_packages(lab, name, session_cmd, terminal, prepare=None, image=
         box.sh(prepare, timeout=1500)
         run(["docker", "cp", os.path.join(HERE, "fixtures", "desktop_client.py"), f"{box.c}:/usr/local/bin/"])
     run(["docker", "cp", DESKTOP_BUNDLE, f"{box.c}:/tmp/desktop.tar.gz"])
-    out = box.mv(f"desktop setup --from /tmp/desktop.tar.gz --desktop {name}", timeout=1500)
+    out = box.mv(f"desktop setup {name} --from /tmp/desktop.tar.gz", timeout=1500)
     check(f"{name} installed" in out, out[-800:])
     check(box.sh("cat /var/lib/meshvpn/desktop/default-session").strip() == name, "the machine's choice is noted")
     box.sh("chmod 644 /tmp/desktop.tar.gz")
@@ -2868,19 +2868,19 @@ def desktop_from_packages(lab, name, session_cmd, terminal, prepare=None, image=
 
 @test
 def test_desktop_mate(lab):
-    """meshvpn desktop setup --desktop mate: MATE from the packages, the machine's default, typing into its terminal."""
+    """meshvpn desktop setup mate: MATE from the packages, the machine's default, typing into its terminal."""
     desktop_from_packages(lab, "mate", "mate-session", "mate-terminal")
 
 
 @test
 def test_desktop_cinnamon(lab):
-    """meshvpn desktop setup --desktop cinnamon: Cinnamon on the system's Xvfb with software OpenGL."""
+    """meshvpn desktop setup cinnamon: Cinnamon on the system's Xvfb with software OpenGL."""
     desktop_from_packages(lab, "cinnamon", "cinnamon-session", "x-terminal-emulator")
 
 
 @test
 def test_desktop_system(lab):
-    """setup --desktop system on Ubuntu 24.04: its own desktop ("Ubuntu on Xorg", GNOME, from
+    """setup system on Ubuntu 24.04: its own desktop ("Ubuntu on Xorg", GNOME, from
     /usr/share/xsessions) on the system's Xvfb that setup installs; typing into its terminal. A container
     has no logind or UPower, which a real machine has: the system bus is started here, systemd's leftover
     seats directory removed (GNOME Shell would ask logind). GNOME's power daemon crashes without UPower
@@ -3331,6 +3331,12 @@ def test_desktop_full(lab):
           "a terminal of the packed desktop runs this machine's own programs")
     log = box.sh("cat /tmp/meshvpn-desktop-*/session.log", ok=False).stdout
     check("using the built-in desktop" not in log, f"Xfce should have stayed up: {log[-1000:]}")
+    # WebGL (web maps, 3D viewers) without a GPU: Chrome's own software renderer.
+    page = ("data:text/html,<body><script>document.body.textContent="
+            "document.createElement('canvas').getContext('webgl')?'WEBGL-YES':'WEBGL-NO'</script>")
+    p = box.sh(f"cd /home/agent && su agent -s /bin/sh -c \"timeout 120 chromium --headless=new --dump-dom '{page}'\"",
+               ok=False, timeout=180)
+    check("WEBGL-YES" in p.stdout, f"no WebGL in the packed Chromium: {p.stdout[-300:]}{p.stderr[-800:]}")
     # What the licences of what's inside ask for, and none of the patented codecs.
     box.sh("test -s /opt/meshvpn-desktop-full/README && test -s /opt/meshvpn-desktop-full/THIRD-PARTY-LICENSES.txt "
            "&& ls /opt/meshvpn-desktop-full/licenses | grep -q ^glibc")
