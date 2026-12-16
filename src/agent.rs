@@ -20,6 +20,9 @@ use crate::proto::{Inventory, Lease, ObjectAd, Perf};
 #[path = "agent_cp.rs"]
 mod cp;
 pub use cp::{download, upload};
+#[path = "agent_login.rs"]
+mod login;
+pub use login::{Logins, askpass};
 
 /// One node as agents see it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -220,7 +223,8 @@ pub fn print_nodes(nodes: &[NodeView]) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Running commands and copying files over SSH (uses the password-less logins of `meshvpn ssh`)
+// Running commands and copying files over SSH (the password-less logins of `meshvpn ssh`, or a
+// password asked once on the terminal)
 
 /// Quotes `s` for a POSIX shell.
 pub fn sh_quote(s: &str) -> String {
@@ -230,12 +234,14 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Remote {
     pub user: String,
     /// Userspace mode: ssh has to go through meshvpn.
     pub socks: bool,
     pub timeout: Duration,
+    /// Shared connections of password logins (`log_in`).
+    pub logins: Logins,
 }
 
 impl Remote {
@@ -252,85 +258,31 @@ impl Remote {
             .unwrap_or_else(|| "root".into())
     }
 
-    /// A shell command on `node`: locally for this machine, over ssh otherwise.
+    /// A shell command on `node`: locally for this machine, over ssh otherwise (through the
+    /// connection of a password login if there is one, `log_in`).
     pub(crate) fn command(&self, node: &NodeView, script: &str) -> Command {
-        self.command_via(node, script, None)
-    }
-
-    /// `command`, through the shared connection at `control` if there is one (`login`).
-    pub(crate) fn command_via(&self, node: &NodeView, script: &str, control: Option<&Path>) -> Command {
         if node.is_self {
             let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
             let mut c = Command::new(shell);
             c.arg(flag).arg(script);
             return c;
         }
-        let mut c = Command::new("ssh");
-        c.args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"])
-            .args(["-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"])
-            // A connection that died without a word (Wi-Fi gone, laptop asleep) ends within a minute.
-            .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
-        if let Some(path) = control {
+        let mut c = self.ssh();
+        c.args(["-o", "BatchMode=yes"]);
+        if let Some(path) = self.logins.socket(self, node) {
             c.arg("-S").arg(path).args(["-o", "ControlMaster=no"]);
-        }
-        if self.socks {
-            let exe = crate::update::current_exe().unwrap_or_else(|_| "meshvpn".into());
-            c.args([
-                "-o",
-                &format!(
-                    "ProxyCommand={}{} nc %h %p",
-                    exe.display(),
-                    crate::networks::current_dir_args()
-                ),
-            ]);
         }
         c.arg(self.destination(node)).arg(script);
         c
     }
 
-    /// For logins that need a password (no key for the node): one SSH connection made now, with
-    /// the prompt on this terminal, that later commands share (`command_via`). None: keys work
-    /// (or nothing to do here). Unix only (OpenSSH's connection sharing).
-    pub(crate) fn login(&self, node: &NodeView) -> Result<Option<std::path::PathBuf>> {
-        if node.is_self || cfg!(windows) {
-            return Ok(None);
-        }
-        let probe = self
-            .command(node, "true")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if probe.is_ok_and(|s| s.success()) {
-            return Ok(None);
-        }
-        // A directory of our own for the connection's socket.
-        let dir = std::env::temp_dir().join(format!("meshvpn-ssh-{:016x}", rand::random::<u64>()));
-        {
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut b = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-            b.create(&dir)?;
-        }
-        let path = dir.join("c");
-        println!(
-            "No SSH key login to {} - log in once (the connection is kept for this):",
-            self.destination(node)
-        );
+    /// ssh with the options every connection here uses (and through meshvpn in userspace mode).
+    fn ssh(&self) -> Command {
         let mut c = Command::new("ssh");
-        c.args([
-            "-M",
-            "-f",
-            "-N",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ConnectTimeout=10",
-        ])
-        .args(["-o", "ControlPersist=10m", "-o", "LogLevel=ERROR"])
-        .arg("-S")
-        .arg(&path);
+        c.args(["-o", "StrictHostKeyChecking=accept-new"])
+            .args(["-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"])
+            // A connection that died without a word (Wi-Fi gone, laptop asleep) ends within a minute.
+            .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
         if self.socks {
             let exe = crate::update::current_exe().unwrap_or_else(|_| "meshvpn".into());
             c.args([
@@ -342,12 +294,7 @@ impl Remote {
                 ),
             ]);
         }
-        c.arg(self.destination(node));
-        if !c.status()?.success() || !path.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-            bail!("could not log in to {}", self.destination(node));
-        }
-        Ok(Some(path))
+        c
     }
 
     /// An interactive login shell on `node` (for a terminal): ssh -t, prompts allowed.
@@ -515,7 +462,12 @@ pub fn exec(targets: &[NodeView], remote: &Remote, command: &[String]) -> Vec<Ru
         command.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ")
     };
     parallel(targets, |n| {
-        run_one(&n.name, remote.command(n, &script), None, remote.timeout)
+        let r = run_one(&n.name, remote.command(n, &script), None, remote.timeout);
+        // No key login there: with a password now (the command never started).
+        if remote.recover(n, &r) {
+            return run_one(&n.name, remote.command(n, &script), None, remote.timeout);
+        }
+        r
     })
 }
 

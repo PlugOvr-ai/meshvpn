@@ -1735,6 +1735,39 @@ def test_exec_cp(lab):
 
 
 @test
+def test_exec_password(lab):
+    """No SSH key login: exec and cp ask for the password once on a terminal (one that doesn't
+    work on a node: ssh asks for that node's own); without a terminal nothing waits."""
+    net, (ctl, g1, g2) = mesh(lab, ["ctl", "g1", "g2"], tags="gpu")
+    for g in (g1, g2):
+        g.sh("echo agent:sekret-1 | chpasswd")
+    p = ctl.mv("exec g1 -- true", user="agent", ok=False)
+    check(p.returncode == 1 and "Permission denied" in p.stdout + p.stderr, f"without a terminal: {p.stdout}{p.stderr}")
+    out = ctl.sh("(sleep 4; printf 'sekret-1\\n') | script -qec 'meshvpn exec tag:gpu -- hostname' /dev/null", user="agent")
+    check(out.count("Password (used for the other nodes too") == 1, f"asked once: {out!r}")
+    check("sekret" not in out, f"the password was shown: {out!r}")
+    check("── g1 (ok" in out and "── g2 (ok" in out, f"exec with a password: {out!r}")
+    check(not ctl.sh("pgrep -x ssh || true").strip(), "ssh connections left behind")
+    ctl.sh("mkdir -p d && head -c 3000000 /dev/urandom > d/w.bin", user="agent")
+    out = ctl.sh("(sleep 4; printf 'sekret-1\\n') | script -qec 'meshvpn cp ./d tag:gpu:/home/agent/r/' /dev/null", user="agent")
+    want = sha(ctl, "d", user="agent")
+    for g in (g1, g2):
+        check(sha(g, "/home/agent/r/d") == want, f"cp with a password to {g.name}: {out[-400:]!r}")
+    # launch --detach: the launcher has no terminal - it gets the connections made before.
+    ctl.sh("(sleep 4; printf 'sekret-1\\n') | script -qec 'meshvpn launch tag:gpu --detach -- sleep 3' /dev/null", user="agent")
+    wait(lambda: ctl.mvj("jobs list", user="agent")[0]["state"] != "running", "detached job ends", 60)
+    job = ctl.mvj("jobs list", user="agent")[0]
+    check(job["state"] == "succeeded", f"detached job with a password: {job}")
+    # Another password on g2: ssh asks for that one.
+    g2.sh("echo agent:sekret-2 | chpasswd")
+    # ssh drops what was typed before its prompt: the second password again until it is asked.
+    out = ctl.sh("(sleep 4; printf 'sekret-1\\n'; for i in 1 2 3 4 5 6 7 8; do sleep 3; printf 'sekret-2\\n'; done) | "
+                 "script -qec 'meshvpn exec tag:gpu -- hostname' /dev/null", user="agent")
+    check("doesn't work for agent@g2" in out and "── g1 (ok" in out and "── g2 (ok" in out, f"g2's own password: {out!r}")
+    check(not ctl.sh("pgrep -x ssh || true").strip(), "ssh connections left behind")
+
+
+@test
 def test_launch(lab):
     """Distributed launch: rendezvous, failure stops the others, jobs stop / kill -9 leave nothing behind."""
     net, (ctl, g1, g2) = mesh(lab, ["ctl", "g1", "g2"], tags="gpu", join_args="--ssh-allow-all agent")
@@ -2545,6 +2578,79 @@ def test_desktop(lab):
     check(clip == "from the browser ✓", f"clipboard from the browser: {clip!r}")
     check("ended" in box.mv("desktop stop", user="agent"), "desktop stop")
     wait(lambda: box.sh("pgrep -x Xvfb", ok=False).returncode != 0, "Xvfb gone after stop", 10)
+
+
+TONE = ("import math, struct, wave, sys; w = wave.open(sys.argv[1], 'wb'); w.setnchannels(1); w.setsampwidth(2); "
+        "w.setframerate(44100); w.writeframes(b''.join(struct.pack('<h', int(16000 * math.sin(i * 440 * 2 * math.pi / 44100))) "
+        "for i in range(44100 * 2)))")
+PEAK = ("import struct, sys; d = open(sys.argv[1], 'rb').read(); d = d[len(d) % 2:]; "
+        "print(max((abs(v) for v in struct.unpack('<%dh' % (len(d) // 2), d)), default=0))")
+
+
+@test
+def test_desktop_drive(lab):
+    """meshvpn desktop for programs: `desktop do` (windows, typing, keys, screenshot, size, close),
+    sound both ways (listen, mic), and `--json` starting the viewer in the background."""
+    check(DESKTOP_BUNDLE, "needs --desktop-bundle (build it with desktop/build-bundle.sh)")
+    net = lab.network("net")
+    hub = lab.node("hub", [net])
+    box = lab.node("box", [net], caps=False, cmd=["sleep", "infinity"])
+    hub.mv(f"init --name hub --endpoint {hub.c}:7870")
+    hub.up()
+    hub.sh("su agent -c 'ssh-keygen -q -t ed25519 -N \"\" -f ~/.ssh/id_ed25519'")
+    box.mv(f"join {invite(hub)} --name box --ssh-allow-all agent")
+    box.up()
+    run(["docker", "cp", DESKTOP_BUNDLE, f"{box.c}:/tmp/desktop.tar.gz"])
+    box.sh("chmod 644 /tmp/desktop.tar.gz")
+    check("installed" in box.mv("desktop setup --from /tmp/desktop.tar.gz", user="agent"), "desktop setup")
+    wait(lambda: hub.sh("su agent -c 'ssh -o BatchMode=yes -o ConnectTimeout=5 agent@box.mesh true'", ok=False).returncode == 0,
+         "ssh from hub to box", 60)
+    do = lambda *a, **kw: json.loads(hub.mv("desktop do box --json " + " ".join(a), user="agent", timeout=180, **kw))  # noqa: E731
+
+    r = do("launch", "'xterm -T drive-test -e sh'", "wait", "3", "windows")
+    check(any("drive-test" in w["title"] for w in r[-1]["windows"]), f"the window should be listed: {r}")
+    r = do("activate", "drive-test", "type", "'echo abc'", "key", "ctrl+u", "type", "'echo typed-ok > /tmp/drive.txt\\n'", "wait", "1")
+    check(r[0]["window"] > 0, f"activate: {r}")
+    check(box.sh("cat /tmp/drive.txt", ok=False).stdout == "typed-ok\n", "typing and ctrl+u in xterm")
+    r = do("shot", "/tmp/s.png")
+    check(r[0]["width"] == 1280 and r[0]["height"] == 800 and r[0]["bytes"] > 1000, f"screenshot: {r}")
+    check(hub.sh("head -c 8 /tmp/s.png | od -An -c").split()[1:4] == ["P", "N", "G"], "a PNG file")
+    r = do("size", "1024", "700", "shot", "/tmp/s2.png", "click", "500", "300", "scroll", "500", "300", "-3", "drag", "10", "10", "200", "200")
+    check(r[0]["width"] == 1024 and r[1]["width"] == 1024 and r[1]["height"] == 700, f"size: {r}")
+    p = hub.mv("desktop do box click 5000 5000", user="agent", ok=False)
+    check(p.returncode != 0 and "outside the screen" in p.stderr, f"a click outside: {p.stderr}")
+    p = hub.mv("desktop do box dance", user="agent", ok=False)
+    check(p.returncode != 0 and "unknown action" in p.stderr and "listen SECONDS" in p.stderr, f"unknown action: {p.stderr}")
+
+    # Sound: the session's programs play into its speaker; `listen` records it.
+    box.sh(f"python3 -c \"{TONE}\" /tmp/tone.wav && chmod 644 /tmp/tone.wav")
+    log = box.sh("cat /tmp/meshvpn-desktop-*/session.log 2>/dev/null || cat /tmp/meshvpn-*/*/session.log 2>/dev/null || true", ok=False).stdout
+    do("launch", "'sh -c \"while true; do paplay /tmp/tone.wav; done\"'", "wait", "1")
+    r = do("listen", "2", "/tmp/heard.wav")
+    check(r[0]["seconds"] > 1.5 and r[0]["peak"] > 0.2, f"the desktop's sound: {r}\n{log[-1500:]}")
+    do("launch", "'pkill -x paplay; pkill -f \"while true; do paplay\"'")
+    # Microphone: a recorder in the session hears what `mic` plays.
+    hub.sh(f"python3 -c \"{TONE}\" /tmp/tone.wav", user="agent")
+    do("launch", "'parecord --raw --format=s16le --rate=48000 --channels=1 /tmp/mic.raw'", "wait", "1",
+       "mic", "/tmp/tone.wav", "launch", "'pkill -x parecord'", "wait", "1")
+    peak = int(box.sh(f"python3 -c \"{PEAK}\" /tmp/mic.raw").strip())
+    check(peak > 8000, f"the microphone should have heard the tone: peak {peak}")
+
+    # close
+    r = do("close", "drive-test", "wait", "1", "windows")
+    check(not any("drive-test" in w["title"] for w in r[-1]["windows"]), f"closed: {r}")
+
+    # --json: the viewer in the background, its link as JSON.
+    v = json.loads(hub.mv("desktop box --json", user="agent", timeout=60))
+    check(v["url"].startswith("http://127.0.0.1:") and "#" in v["url"] and v["pid"] > 0, f"viewer: {v}")
+    page = hub.sh(f"curl -s http://127.0.0.1:{v['port']}/")
+    check("agent@box" in page, "the viewer serves its page")
+    token = v["url"].split("#", 1)[1]
+    p = hub.sh(f"python3 /usr/local/bin/desktop_client.py {v['port']} {token}", user="agent", ok=False, timeout=240)
+    check(p.returncode == 0, f"a browser through the background viewer: {p.stdout[-500:]}{p.stderr[-500:]}")
+    hub.sh(f"kill {v['pid']}")
+    check("ended" in box.mv("desktop stop", user="agent"), "desktop stop")
+    wait(lambda: box.sh("pgrep -x pulseaudio", ok=False).returncode != 0, "the session's sound server gone after stop", 10)
 
 
 @test

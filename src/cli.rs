@@ -213,7 +213,8 @@ enum Cmd {
         cmd: TagCmd,
     },
     /// Run a command on several nodes at once, e.g. `meshvpn exec tag:gpu -- nvidia-smi`.
-    /// Uses the password-less SSH logins (`meshvpn ssh`) of the target nodes.
+    /// Uses the password-less SSH logins (`meshvpn ssh`) of the target nodes; where there is
+    /// none, it asks for the password on the terminal (once for all nodes).
     Exec {
         /// Nodes: all, tag:<tag>, names (several add up).
         #[arg(required = true)]
@@ -328,6 +329,9 @@ enum Cmd {
         /// with its windows as they are (X11 only; visible there while shared).
         #[arg(long, conflicts_with = "xfce")]
         screen: bool,
+        /// The viewer of `--json` (it runs in the background and writes its link here).
+        #[arg(long, hide = true)]
+        serve_to: Option<PathBuf>,
     },
     /// Connect stdin/stdout to HOST:PORT in the mesh (for ssh's ProxyCommand in userspace mode).
     Nc { host: String, port: u16 },
@@ -593,6 +597,27 @@ enum DesktopCmd {
     Local,
     /// End your desktop session on this machine (closes its applications).
     Stop,
+    /// Drive a node's desktop from a program, without a browser (test harnesses, coding
+    /// agents): actions in order over one connection, e.g.
+    /// `meshvpn desktop do gpu1 launch xterm wait 2 type 'ls\n' shot out.png windows`.
+    /// Actions: shot [FILE], windows, click X Y [left|right|middle], double X Y, move X Y,
+    /// drag X1 Y1 X2 Y2, scroll X Y N, type TEXT, key COMBO (ctrl+s, alt+F4, Return),
+    /// activate WINDOW, close WINDOW (id or part of the title), launch COMMAND,
+    /// clipboard TEXT, size W H, wait SECONDS, listen SECONDS [FILE.wav] (the desktop's
+    /// sound), mic FILE.wav (into its microphone). With --json: one result per action.
+    Do {
+        /// The node whose desktop to drive.
+        node: String,
+        /// Account on the node (default: as `meshvpn desktop`).
+        #[arg(short, long)]
+        user: Option<String>,
+        /// Which desktop (as `meshvpn desktop --session`).
+        #[arg(long, value_parser = ["system", "xfce", "mate", "cinnamon", "plain", "screen"])]
+        session: Option<String>,
+        /// The actions.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        actions: Vec<String>,
+    },
     /// Point an unpacked packed desktop at another place, of the same length as the one it was
     /// built for (used by the installer without root).
     #[command(hide = true)]
@@ -798,6 +823,10 @@ pub fn main_with(ext: std::sync::Arc<dyn crate::ext::Extension>) {
 
 /// The meshvpn program.
 pub fn main() {
+    // Started by ssh to hand it the password of a login (`meshvpn exec` etc. without SSH keys).
+    if agent::askpass() {
+        return;
+    }
     let cli = {
         use clap::{CommandFactory, FromArgMatches};
         let mut cmd = Cli::command();
@@ -1415,6 +1444,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                         user: agent::Remote::default_user(),
                         socks: st.socks.is_some(),
                         timeout: std::time::Duration::from_secs(120),
+                        ..Default::default()
                     };
                     if !crate::netcheck::check(&group, &master, port, mb, &remote, json)? {
                         std::process::exit(1);
@@ -1654,7 +1684,16 @@ fn real_main(cli: Cli) -> Result<i32> {
                 }
                 args.push("--".into());
                 args.extend(command);
-                let job = launch::detach(&dir, &args)?;
+                // The launcher runs without a terminal: password logins are made here.
+                let st = agent::status(&dir)?;
+                let group = agent::select(&agent::nodes(&st), &opts.selectors)?;
+                let remote = agent::Remote {
+                    user: opts.user.clone().unwrap_or_else(agent::Remote::default_user),
+                    socks: st.socks.is_some(),
+                    ..Default::default()
+                };
+                remote.log_in(&group);
+                let job = launch::detach(&dir, &args, Some(remote.logins.hand_over()))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&job)?);
                 } else {
@@ -1834,6 +1873,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                 user: user.unwrap_or_else(agent::Remote::default_user),
                 socks: st.socks.is_some(),
                 timeout: std::time::Duration::from_secs(timeout),
+                ..Default::default()
             };
             let results = agent::exec(&targets, &remote, &command);
             if json {
@@ -1856,6 +1896,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                 user: user.unwrap_or_else(agent::Remote::default_user),
                 socks: st.socks.is_some(),
                 timeout: std::time::Duration::from_secs(timeout),
+                ..Default::default()
             };
             let pick = |sel: &[String]| -> Result<Vec<agent::NodeView>> {
                 let mut t = agent::select(&all, sel)?;
@@ -2088,6 +2129,7 @@ fn real_main(cli: Cli) -> Result<i32> {
             xfce,
             plain,
             screen,
+            serve_to,
         } => match cmd {
             Some(DesktopCmd::Setup {
                 which,
@@ -2149,37 +2191,41 @@ fn real_main(cli: Cli) -> Result<i32> {
                 init_logging(None)?;
                 desktop::session::run(&session)?;
             }
+            Some(DesktopCmd::Do {
+                node,
+                user,
+                session,
+                actions,
+            }) => {
+                let screen = session.as_deref() == Some("screen");
+                let session = desktop_session(session.as_deref().filter(|s| *s != "screen"), false, false, screen);
+                let target = desktop_target(&dir, &node, user, session)?;
+                desktop::drive::run(&target, &actions, json)?;
+            }
             None => {
                 let Some(node) = node else {
                     bail!("which node? e.g. meshvpn desktop <node> (see meshvpn nodes)");
                 };
-                if std::env::var_os("MESHVPN_DESKTOP_BRIDGE").is_some() {
-                    let mut target = desktop::client::Target::test(&node, user.as_deref());
-                    target.session = desktop_session(session.as_deref(), xfce, plain, screen);
-                    desktop::client::run(target, port, open && !no_browser)?;
-                    return Ok(0);
-                }
-                let st = agent::status(&dir)?;
-                let targets = agent::select(&agent::nodes(&st), &[node])?;
-                let [node] = <[agent::NodeView; 1]>::try_from(targets)
-                    .map_err(|_| anyhow::anyhow!("select exactly one node"))?;
-                let remote = agent::Remote {
-                    // Default: a User from ~/.ssh/config, else the node's announced default.
-                    user: user.unwrap_or_else(|| agent::Remote::login_user_for(&node)),
-                    socks: st.socks.is_some(),
-                    timeout: std::time::Duration::from_secs(30),
-                };
                 let session = desktop_session(session.as_deref(), xfce, plain, screen);
-                desktop::client::run(
-                    desktop::client::Target {
-                        node,
-                        remote,
-                        session,
-                        control: None,
-                    },
-                    port,
-                    open && !no_browser,
-                )?;
+                let target = desktop_target(&dir, &node, user, session)?;
+                if let Some(file) = serve_to {
+                    desktop::client::serve_to(target, port, &file)?;
+                } else if json {
+                    // For programs: the viewer in the background, its link as JSON.
+                    target.remote.log_in(std::slice::from_ref(&target.node));
+                    let mut args: Vec<std::ffi::OsString> = vec!["--dir".into(), dir.clone().into(), "desktop".into()];
+                    args.extend([node.into(), "--user".into(), target.remote.user.clone().into()]);
+                    args.extend(["--port".into(), port.to_string().into()]);
+                    match target.session {
+                        "auto" => {}
+                        "screen" => args.push("--screen".into()),
+                        s => args.extend(["--session".into(), s.into()]),
+                    }
+                    let v = desktop::client::background(&args, Some(target.remote.logins.hand_over()))?;
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    desktop::client::run(target, port, open && !no_browser)?;
+                }
             }
         },
         Cmd::Nc { host, port } => {
@@ -2359,6 +2405,31 @@ fn real_main(cli: Cli) -> Result<i32> {
 
 /// All commands: meshvpn's and an extension's.
 /// The session `meshvpn desktop <node>` asks the node for.
+/// The desktop of `node` to connect to (tests: MESHVPN_DESKTOP_BRIDGE, no mesh lookup).
+fn desktop_target(
+    dir: &Path,
+    node: &str,
+    user: Option<String>,
+    session: &'static str,
+) -> Result<desktop::client::Target> {
+    if std::env::var_os("MESHVPN_DESKTOP_BRIDGE").is_some() {
+        let mut target = desktop::client::Target::test(node, user.as_deref());
+        target.session = session;
+        return Ok(target);
+    }
+    let st = agent::status(dir)?;
+    let targets = agent::select(&agent::nodes(&st), &[node.to_string()])?;
+    let [node] = <[agent::NodeView; 1]>::try_from(targets).map_err(|_| anyhow::anyhow!("select exactly one node"))?;
+    let remote = agent::Remote {
+        // Default: a User from ~/.ssh/config, else the node's announced default.
+        user: user.unwrap_or_else(|| agent::Remote::login_user_for(&node)),
+        socks: st.socks.is_some(),
+        timeout: std::time::Duration::from_secs(30),
+        ..Default::default()
+    };
+    Ok(desktop::client::Target { node, remote, session })
+}
+
 fn desktop_session(session: Option<&str>, xfce: bool, plain: bool, screen: bool) -> &'static str {
     match session {
         Some("xfce") => "xfce",
@@ -3533,10 +3604,12 @@ fn gpu_cmd(dir: &Path, cmd: GpuCmd, json: bool) -> Result<i32> {
     }
     let st = agent::status(dir)?;
     let all = agent::nodes(&st);
+    let logins = agent::Logins::default(); // a password asked once serves every node
     let remote = |user: Option<String>| agent::Remote {
         user: user.unwrap_or_else(agent::Remote::default_user),
         socks: st.socks.is_some(),
         timeout: std::time::Duration::from_secs(60),
+        logins: logins.clone(),
     };
     let grants: Vec<gpu::Grant> = match cmd {
         GpuCmd::List { selectors } => {

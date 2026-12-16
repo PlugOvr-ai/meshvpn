@@ -425,6 +425,7 @@ impl App {
             user: user.clone(),
             socks: self.socks,
             timeout: Duration::from_secs(10),
+            ..Default::default()
         };
         let cmd = remote.shell(node);
         let title = if node.is_self {
@@ -462,6 +463,7 @@ impl App {
             user: user.clone(),
             socks: self.socks,
             timeout: Duration::from_secs(30),
+            ..Default::default()
         };
         // The console can't ask for a password: without a key, the command line can.
         if !n.is_self {
@@ -490,7 +492,6 @@ impl App {
             node: n,
             remote,
             session: "auto",
-            control: None,
         };
         match crate::desktop::client::start(target, 0) {
             Ok(v) => {

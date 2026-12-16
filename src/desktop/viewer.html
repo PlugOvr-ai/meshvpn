@@ -89,7 +89,8 @@
   <div id="mons" hidden></div>
   <div id="tabs"></div>
   <button id="clipBtn" title="Clipboard">Clipboard</button>
-  <button id="soundBtn" hidden title="Sound of the machine">🔇</button>
+  <button id="soundBtn" hidden title="Sound of the desktop">🔇</button>
+  <button id="micBtn" hidden title="Your microphone into the desktop (its programs hear it as a microphone)" style="opacity:.5">🎤</button>
   <button id="fullBtn" title="Fullscreen (keyboard shortcuts like Ctrl+W go to the desktop)">⛶</button>
   <button id="endBtn" title="End this desktop session (closes its applications)">⏻</button>
 </div>
@@ -137,7 +138,7 @@
 "use strict";
 const S_INIT=1,S_TILE=2,S_FRAME_END=3,S_WINDOWS=4,S_CLIPBOARD=5,S_CURSOR=6,S_APPS=7,S_NOTICE=8,S_FILES=9,S_FILE_DATA=10,S_FILE_DONE=11,S_MONITORS=12,S_VIDEO=13,S_STATE=14,S_AUDIO=15;
 const C_POINTER=101,C_WHEEL=102,C_KEY=103,C_CLIPBOARD=104,C_ACTIVATE=105,C_CLOSE=106,C_LAUNCH=107,C_ACK=108,C_REFRESH=109,C_RESIZE=110;
-const C_FILES=111,C_FILE_READ=112,C_FILE_WRITE=113,C_FILE_OP=114,C_MONITOR=115,C_CAPS=118,C_STOP=120,C_AUDIO=122;
+const C_FILES=111,C_FILE_READ=112,C_FILE_WRITE=113,C_FILE_OP=114,C_MONITOR=115,C_CAPS=118,C_STOP=120,C_AUDIO=122,C_MIC=126;
 const $ = id => document.getElementById(id);
 const canvas = $("screen"), ctx = canvas.getContext("2d"), area = $("area");
 // The link's token works once (it may show in the list of processes on this computer): it is
@@ -255,10 +256,13 @@ function tabs(list) {
     t.append(b);
   }
 }
-// The shared screen's state: view only (set by the person there), and whether it has sound.
+// The desktop's state: view only (set by the person at a shared screen), whether it has sound
+// and a microphone.
 function onState(st) {
   $("viewOnly").hidden = !st.view_only;
   $("soundBtn").hidden = !st.audio;
+  $("micBtn").hidden = !st.mic || !!st.view_only;
+  if ((!st.mic || st.view_only) && micOn) setMic(false);
   if (st.audio) {
     let want = true;
     try { want = localStorage.getItem("meshvpn.sound") !== "off"; } catch (_) {}
@@ -286,6 +290,62 @@ async function setSound(on, remember) {
   send(C_AUDIO, enc.encode(JSON.stringify({ on, codecs })));
 }
 $("soundBtn").onclick = () => setSound(!audioOn, true);
+
+// The microphone: PCM s16le 48 kHz mono in 20 ms pieces (resampled here: Firefox can't take the
+// microphone into an AudioContext of another rate). Only while switched on, never remembered.
+const MIC_WORKLET = `class Mic extends AudioWorkletProcessor {
+  constructor() { super(); this.step = sampleRate / 48000; this.t = 0; this.prev = 0; this.buf = new Int16Array(960); this.n = 0; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let k = 0; k < ch.length; k++) {
+      const x = ch[k];
+      while (this.t <= 1) {
+        const v = Math.max(-1, Math.min(1, this.prev + (x - this.prev) * this.t));
+        this.buf[this.n++] = v < 0 ? v * 32768 : v * 32767;
+        if (this.n === 960) { this.port.postMessage(this.buf.slice(0)); this.n = 0; }
+        this.t += this.step;
+      }
+      this.t -= 1; this.prev = x;
+    }
+    return true;
+  }
+}
+registerProcessor("meshvpn-mic", Mic);`;
+let micOn = false, micStream = null, micCtx = null;
+async function setMic(on) {
+  if (!on) {
+    micOn = false;
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    if (micCtx) micCtx.close().catch(() => {});
+    micStream = micCtx = null;
+    send(C_MIC, new Uint8Array(0));
+  } else {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { notice("This browser gives no microphone to this page.", 8000); return; }
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      micCtx = new AudioContext({ latencyHint: "interactive" });
+      await micCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([MIC_WORKLET], { type: "application/javascript" })));
+      const node = new AudioWorkletNode(micCtx, "meshvpn-mic");
+      node.port.onmessage = e => {
+        if (!micOn) return;
+        const b = new Uint8Array(1 + e.data.byteLength); b[0] = 2; b.set(new Uint8Array(e.data.buffer), 1); send(C_MIC, b);
+      };
+      micCtx.createMediaStreamSource(micStream).connect(node);
+      // Pulled only when connected through: silently.
+      const mute = micCtx.createGain(); mute.gain.value = 0; node.connect(mute); mute.connect(micCtx.destination);
+      await micCtx.resume();
+      micOn = true;
+    } catch (e) {
+      notice("No microphone: " + (e && e.message ? e.message : e), 8000);
+      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      micStream = null; micCtx = null; micOn = false;
+    }
+  }
+  $("micBtn").style.opacity = micOn ? "1" : ".5";
+  $("micBtn").title = micOn ? "Microphone on: the desktop hears you (click to switch off)" : "Your microphone into the desktop (its programs hear it as a microphone)";
+}
+$("micBtn").onclick = () => setMic(!micOn);
 // Browsers start sound only after a click or key here.
 for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, () => { if (actx && actx.state !== "running" && audioOn) actx.resume().catch(() => {}); }, true);
 function playPcm(chs, frames) {

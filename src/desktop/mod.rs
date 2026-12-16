@@ -7,6 +7,7 @@ pub mod audio;
 pub mod bar;
 pub mod bundle;
 pub mod client;
+pub mod drive;
 #[cfg(unix)]
 pub mod local;
 pub mod proto;

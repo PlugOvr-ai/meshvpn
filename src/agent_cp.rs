@@ -461,6 +461,7 @@ pub fn upload(
     progress: Option<&Progress>,
 ) -> Result<Vec<RunResult>> {
     let entries = scan(sources)?;
+    remote.log_in(targets);
     let total: u64 = entries.iter().map(|(_, e)| e.size).sum();
     if let Some(p) = progress {
         p.add_total(total * targets.len() as u64);
@@ -680,6 +681,7 @@ pub fn download(
     progress: Option<&Progress>,
 ) -> Result<Vec<RunResult>> {
     let several = targets.len() > 1;
+    remote.log_in(targets);
     Ok(super::parallel(targets, |n| {
         let dir = PathBuf::from(if several {
             format!("{dest}/{}", n.name)

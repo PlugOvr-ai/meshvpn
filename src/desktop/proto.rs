@@ -17,6 +17,8 @@ pub const S_FILE_DONE: u8 = 11; // JSON {id, ok, error}: end of a read error, up
 pub const S_VIDEO: u8 = 13; // kind u8 (0 avcC setup, 1 key frame, 2 frame), w u16, h u16, H.264 (AVCC); C_ACK per decoded frame
 pub const S_STATE: u8 = 14; // JSON {view_only, audio}: view only (set at the screen), sound available
 pub const S_AUDIO: u8 = 15; // codec u8 (1 Opus packet, 2 PCM s16le 48 kHz stereo), data
+pub const S_SHOT: u8 = 16; // PNG of the screen (C_SHOT)
+pub const S_PONG: u8 = 17; // id u32 (C_PING): everything sent before it is done
 pub const S_MONITORS: u8 = 12; // JSON {monitors: [{name, primary, x, y, w, h}], view: index or null (all)}
 
 // browser -> session
@@ -41,6 +43,10 @@ pub const C_RAWKEY: u8 = 117; // down u8, X key code u8 (the desk's keyboard lay
 pub const C_HELLO: u8 = 121; // JSON {who}: who is viewing (sent by `desktop attach`, shown on a shared screen)
 pub const C_AUDIO: u8 = 122; // JSON {on, codecs: ["opus", "pcm"]}: sound wanted
 pub const C_STOP: u8 = 120; // end the session (closes all apps)
+pub const C_AGENT: u8 = 123; // a program, not a person (`desktop do`): no picture stream
+pub const C_SHOT: u8 = 124; // settle u16 ms: a PNG (S_SHOT) once the screen was still that long (at most 5 s)
+pub const C_PING: u8 = 125; // id u32: answered with S_PONG
+pub const C_MIC: u8 = 126; // codec u8 (2: PCM s16le 48 kHz mono), data; empty: the microphone is off
 
 pub const MAX_MESSAGE: usize = 32 << 20;
 

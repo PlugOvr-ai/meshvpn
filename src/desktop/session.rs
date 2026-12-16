@@ -809,6 +809,29 @@ pub fn run(want: &str) -> Result<()> {
             v
         },
         gpu,
+        sound: vec![],
+    };
+    let mut env = env;
+    // Sound both ways: a speaker and a microphone of the session's own.
+    let devices = match super::audio::devices(&dir, &dpy.to_string()) {
+        Ok(d) => {
+            info!(
+                "sound: speaker {}, microphone {}{}",
+                d.speaker,
+                d.mic,
+                if d.server.is_some() {
+                    " (a sound server of its own)"
+                } else {
+                    ""
+                }
+            );
+            env.sound = d.environment();
+            Some(d)
+        }
+        Err(e) => {
+            info!("no sound in this session: {e}");
+            None
+        }
     };
     if let Some(h) = &env.chrome_home {
         info!("Chrome runs with its own profile here: {}", h.display());
@@ -820,6 +843,7 @@ pub fn run(want: &str) -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let mut desk = Desk::new(conn, env, mode)?;
     desk.notice = notice;
+    desk.devices = devices;
     std::fs::write(dir.join("mode"), mode.name())?;
     if let Some(line) = mode.start_line() {
         if mode == Mode::Xfce {
@@ -893,6 +917,7 @@ fn run_screen(dir: &Path, sock: &Path) -> Result<()> {
         chrome_home: None,
         desktop: vec![],
         gpu: vec![],
+        sound: vec![],
     };
     std::fs::write(dir.join("mode"), Mode::Screen.name())?;
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -1472,6 +1497,8 @@ struct AppEnv {
     desktop: Vec<(&'static str, String)>,
     /// VirtualGL: OpenGL of every program on the GPU (see `gl_on_gpu`).
     gpu: Vec<(String, String)>,
+    /// The session's speaker and microphone (see `audio::devices`).
+    sound: Vec<(String, String)>,
 }
 
 /// Chrome and Chromium hand a start over to a browser of the same profile that already runs on
@@ -1579,6 +1606,8 @@ struct Client {
     /// Wants the sound, and can play Opus.
     audio: bool,
     opus: bool,
+    /// A program (`meshvpn desktop do`): no picture stream, screenshots on request.
+    agent: bool,
 }
 
 struct Managed {
@@ -1660,6 +1689,14 @@ struct Desk {
     last_raise: Instant,
     /// --screen: the machine's sound, while a browser wants it.
     audio: Option<super::audio::Capture>,
+    /// Screenshots asked for (client, when, how long the screen must be still), and when the
+    /// screen last changed.
+    shots: Vec<(u64, Instant, Duration)>,
+    last_damage: Instant,
+    /// The session's own speaker and microphone (not on a shared screen), and the browser
+    /// whose microphone plays into it now.
+    devices: Option<super::audio::Devices>,
+    mic: Option<(u64, super::audio::MicPlayer)>,
 }
 
 /// A monitor of the shared screen (RandR).
@@ -1818,6 +1855,10 @@ impl Desk {
             view_only: false,
             last_raise: Instant::now(),
             audio: None,
+            shots: vec![],
+            last_damage: Instant::now(),
+            devices: None,
+            mic: None,
         };
         if shared {
             d.load_monitors();
@@ -1861,8 +1902,11 @@ impl Desk {
                 let _ = b.raise(&self.conn);
                 self.last_raise = Instant::now();
             }
+            if !self.shots.is_empty() {
+                self.take_shots();
+            }
             if self.dirty
-                && !self.clients.is_empty()
+                && self.clients.iter().any(|c| !c.agent)
                 && self.last_frame.elapsed() >= FRAME_INTERVAL
                 && self.clients.iter().all(|c| c.inflight < 2)
             {
@@ -1962,6 +2006,7 @@ impl Desk {
                     who: "someone".into(),
                     audio: false,
                     opus: false,
+                    agent: false,
                 };
                 let mut hello = frame(S_INIT, &[self.w.to_le_bytes(), self.h.to_le_bytes()].concat());
                 hello.extend(self.windows_msg());
@@ -1998,6 +2043,9 @@ impl Desk {
                     );
                 }
                 self.update_audio();
+                if self.mic.as_ref().is_some_and(|(owner, _)| *owner == id) {
+                    self.mic = None;
+                }
                 if self.screen && self.clients.is_empty() {
                     self.tell_screen("Your screen is no longer shared.");
                     if let Some(b) = self.bar.take() {
@@ -2032,6 +2080,7 @@ impl Desk {
                     | C_LAUNCH
                     | C_FILE_WRITE
                     | C_FILE_OP
+                    | C_MIC
             )
         {
             return Ok(());
@@ -2048,10 +2097,27 @@ impl Desk {
             C_AUDIO => {
                 let v: serde_json::Value = serde_json::from_slice(p).unwrap_or_default();
                 if let Some(c) = self.clients.iter_mut().find(|c| c.id == from) {
-                    c.audio = self.screen && v["on"].as_bool().unwrap_or(false);
+                    c.audio = (self.screen || self.devices.is_some()) && v["on"].as_bool().unwrap_or(false);
                     c.opus = v["codecs"].as_array().is_some_and(|a| a.iter().any(|x| x == "opus"));
                 }
                 self.update_audio();
+            }
+            C_AGENT => {
+                if let Some(c) = self.clients.iter_mut().find(|c| c.id == from) {
+                    c.agent = true;
+                    c.video = false;
+                }
+            }
+            C_SHOT => {
+                let settle = Duration::from_millis(u16_at(p, 0) as u64);
+                self.shots.push((from, Instant::now(), settle));
+            }
+            C_MIC => self.mic_in(from, p),
+            C_PING => {
+                // Input sent before it reached the X server.
+                self.conn.flush()?;
+                let _ = self.conn.get_input_focus()?.reply();
+                self.send_to(from, frame(S_PONG, p.get(..4).unwrap_or_default()));
             }
             C_ACK => {
                 if let Some(c) = self.clients.iter_mut().find(|c| c.id == from) {
@@ -2202,6 +2268,72 @@ impl Desk {
         Ok(())
     }
 
+    /// The browser's microphone (C_MIC): PCM into the session's microphone; empty: off. The
+    /// browser that spoke last has it.
+    fn mic_in(&mut self, from: u64, p: &[u8]) {
+        if p.is_empty() {
+            if self.mic.as_ref().is_some_and(|(owner, _)| *owner == from) {
+                self.mic = None;
+                info!("microphone off");
+            }
+            return;
+        }
+        let Some(dev) = &self.devices else { return };
+        if p[0] != 2 {
+            return;
+        }
+        if self.mic.as_ref().is_none_or(|(owner, _)| *owner != from) {
+            self.mic = None;
+            match dev.mic_player() {
+                Ok(m) => {
+                    info!("microphone on");
+                    self.mic = Some((from, m));
+                }
+                Err(e) => {
+                    self.send_to(from, frame(S_NOTICE, format!("{e:#}").as_bytes()));
+                    return;
+                }
+            }
+        }
+        if let Some((_, m)) = &self.mic
+            && !m.play(&p[1..])
+        {
+            warn!("the microphone player ended");
+            self.mic = None;
+        }
+    }
+
+    /// Screenshots whose screen has been still long enough (or waited 5 s), as PNG.
+    fn take_shots(&mut self) {
+        let now = Instant::now();
+        let quiet = self.last_damage.elapsed();
+        let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shots)
+            .into_iter()
+            .partition(|(_, asked, settle)| quiet >= *settle || now.duration_since(*asked) >= Duration::from_secs(5));
+        self.shots = wait;
+        if ready.is_empty() {
+            return;
+        }
+        let png = match self.capture() {
+            Ok(bgrx) => {
+                let rgb: Vec<u8> = bgrx
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[2], p[1], p[0]])
+                    .collect();
+                encode_png(&rgb, self.w as u32, self.h as u32, png::ColorType::Rgb).unwrap_or_default()
+            }
+            Err(e) => {
+                warn!("screenshot: {e:#}");
+                vec![]
+            }
+        };
+        for (id, _, _) in ready {
+            self.send_to(id, frame(S_SHOT, &png));
+        }
+    }
+
     fn launch(&mut self, line: &str) {
         match self.spawn(line) {
             Ok(child) => {
@@ -2238,6 +2370,7 @@ impl Desk {
                     .map(|(k, v)| (*k, v)),
             )
             .envs(self.env.gpu.iter().map(|(k, v)| (k, v)))
+            .envs(self.env.sound.iter().map(|(k, v)| (k, v)))
             .envs((!self.screen).then(|| {
                 // The desktop's own (Ubuntu's xdg-ubuntu) after meshvpn's.
                 let dirs = self
@@ -2556,7 +2689,7 @@ impl Desk {
         }
         let stride = w * 4;
         let (want_enc, want_raw) = (
-            self.clients.iter().any(|c| !c.local && !c.video),
+            self.clients.iter().any(|c| !c.local && !c.video && !c.agent),
             self.clients.iter().any(|c| c.local),
         );
         let mut any_change = false;
@@ -2612,7 +2745,7 @@ impl Desk {
         out.extend(frame(S_FRAME_END, b""));
         raw_out.extend(frame(S_FRAME_END, b""));
         self.clients.retain_mut(|c| {
-            if c.video {
+            if c.video || c.agent {
                 return true;
             }
             c.inflight += 1;
@@ -2756,7 +2889,10 @@ impl Desk {
                         None => {}
                     }
                 }
-                Event::DamageNotify(_) => self.dirty = true,
+                Event::DamageNotify(_) => {
+                    self.dirty = true;
+                    self.last_damage = Instant::now();
+                }
                 Event::MapRequest(e) => self.manage(e.window)?,
                 Event::ConfigureRequest(e) => self.configure_request(e)?,
                 Event::UnmapNotify(e) if !self.external_wm => {
@@ -3257,7 +3393,11 @@ impl Desk {
 
     /// A notification on the shared screen itself, for whoever sits in front of it.
     fn state_msg(&self) -> Vec<u8> {
-        let state = serde_json::json!({ "view_only": self.view_only, "audio": self.screen });
+        let state = serde_json::json!({
+            "view_only": self.view_only,
+            "audio": self.screen || self.devices.is_some(),
+            "mic": self.devices.is_some(),
+        });
         frame(S_STATE, state.to_string().as_bytes())
     }
 
@@ -3323,7 +3463,11 @@ impl Desk {
             return;
         }
         self.audio = None;
-        match super::audio::start(opus) {
+        let (source, server) = match &self.devices {
+            Some(d) => (d.monitor(), d.server.clone()),
+            None => ("@DEFAULT_MONITOR@".to_string(), None),
+        };
+        match super::audio::start(opus, &source, server.as_deref()) {
             Ok(a) => {
                 info!("sound: {}", if a.codec == super::audio::OPUS { "Opus" } else { "PCM" });
                 self.audio = Some(a);

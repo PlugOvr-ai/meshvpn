@@ -492,7 +492,20 @@ applications you want to run.
   bar ends the session and its applications.
 * **First use** downloads the bundle by itself; on machines without internet copy `meshvpn-desktop-<arch>.tar.gz` from
   the release and run `meshvpn desktop setup --from <file>` (also handy in a Dockerfile).
-* Apps get a UTF-8 locale and the bundled DejaVu fonts if the image has none. Not yet: sound. GPU: see `setup --gpu` below.
+* Apps get a UTF-8 locale and the bundled DejaVu fonts if the image has none. GPU: see `setup --gpu` below.
+* **Sound both ways:** every session has a speaker and a microphone of its own. 🔊 plays the desktop's sound in the
+  browser, 🎤 sends your browser's microphone into the desktop: its programs see it as an ordinary microphone (voice
+  apps can be tried live). It uses the user's PulseAudio or PipeWire; where none runs (containers), the session starts
+  its own PulseAudio if the `pulseaudio` package is installed (plus `pulseaudio-utils` or ffmpeg). On a shared screen
+  (`--screen`): its sound, no microphone.
+* **For programs (test harnesses, coding agents):** `meshvpn desktop do <node> <actions>` drives the desktop without
+  a browser, over one connection, e.g.
+  `meshvpn desktop do gpu1 --json launch xterm wait 2 type 'make test\n' key ctrl+s shot out.png windows`.
+  Actions: `shot [FILE]` (PNG, once the screen is still), `windows`, `click X Y [right|middle]`, `double`, `move`,
+  `drag`, `scroll X Y N`, `type TEXT`, `key COMBO` (`ctrl+s`, `alt+F4`, `Return`), `activate`/`close WINDOW` (id or
+  part of the title), `launch COMMAND`, `clipboard TEXT`, `size W H`, `wait SECONDS`, `listen SECONDS [FILE.wav]`
+  (the desktop's sound), `mic FILE.wav` (into its microphone). `meshvpn desktop <node> --json` starts the viewer in
+  the background and returns `{url, port, pid}` (it ends 10 minutes after its last browser tab closed).
 * **A full desktop: Xfce, MATE or Cinnamon.** `sudo meshvpn desktop setup mate` on the node (or `xfce`,
   `cinnamon`; also at install time: `install.sh --desktop mate`) installs it with the system's package manager (apt,
   dnf, zypper; Xfce and MATE also apk) and makes it the node's choice: from then on `meshvpn desktop <node>` opens it,
@@ -612,7 +625,7 @@ same instructions automatically when they connect.
 |---|---|
 | `meshvpn nodes [selectors] [--free-gpus N]` | Nodes with tags and hardware: CPU, memory, disk, GPUs with memory/utilisation, driver and CUDA. Nodes publish this themselves; no login needed |
 | `sudo meshvpn tag add gpu trainer` | Label this node (or `join --tag gpu,trainer`) |
-| `meshvpn exec tag:gpu -- nvidia-smi` | Run a command on many nodes in parallel; output and exit code per node (uses the password-less SSH logins) |
+| `meshvpn exec tag:gpu -- nvidia-smi` | Run a command on many nodes in parallel; output and exit code per node (uses the password-less SSH logins; without one it asks for the password, once for all nodes) |
 | `meshvpn cp ./code tag:gpu:/srv/` / `meshvpn cp tag:gpu:/srv/out.log ./logs` | Copy to or from many nodes (the destination is a directory; downloads go to `logs/<node>/`). Survives breaks: it reconnects by itself, and the same command again skips finished files and continues big ones where they stopped |
 | `sudo meshvpn net matrix --measure <nodes>` | RTT, mesh throughput and **direct LAN paths** from this node to the named nodes (at most 16; test data only over direct paths), with the LAN path's own throughput (4 streams straight to the other node, as NCCL uses it). A LAN path is a shared subnet, or a peer's own private address that the mesh's direct path already reaches (pods of a cluster). Without `--measure`: what every node measured itself (each checks its direct paths every 5 minutes) |
 | `meshvpn net why <node>` | **Why there's no direct connection** to a node: tests from both ends for about 10 seconds, says what got through and what to do. Exit code 1 without a direct connection; both nodes need this version for the full answer |

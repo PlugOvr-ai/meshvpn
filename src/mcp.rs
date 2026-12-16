@@ -222,6 +222,7 @@ fn remote(st: &crate::node::Status, args: &Value, timeout: u64) -> Remote {
             .unwrap_or_else(Remote::default_user),
         socks: st.socks.is_some(),
         timeout: Duration::from_secs(args.get("timeout_s").and_then(Value::as_u64).unwrap_or(timeout)),
+        ..Default::default()
     }
 }
 
@@ -353,7 +354,7 @@ fn call(dir: &Path, name: &str, args: &Value) -> Result<Value> {
                 bail!("command is required");
             }
             a.extend(command);
-            Ok(serde_json::to_value(crate::launch::detach(dir, &a)?)?)
+            Ok(serde_json::to_value(crate::launch::detach(dir, &a, None)?)?)
         }
         "gpu_list" => {
             let (_, nodes) = targets(dir, args, false)?;

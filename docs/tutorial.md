@@ -283,6 +283,18 @@ In the browser:
   through the folder, the wheel zooms), text files in a preview, any file downloads with ⬇, and files dropped on the
   panel or the desktop are uploaded.
 * The desktop always has the size of the browser window, and **sessions keep running** when you close the tab.
+* 🔊 plays the desktop's **sound**, 🎤 sends your **microphone** into it (its programs hear you as a microphone). In
+  containers this needs the `pulseaudio` package on the node.
+
+**For scripts and AI agents:** `meshvpn desktop do` drives a desktop without a browser, and `--json` gives one result
+per action:
+
+```sh
+meshvpn desktop do gpu1 launch 'xterm -e htop' wait 2 shot htop.png windows
+meshvpn desktop do gpu1 activate htop key q type 'echo done\n'
+meshvpn desktop do gpu1 mic question.wav listen 5 answer.wav   # voice in, sound out
+meshvpn desktop gpu1 --json      # the viewer in the background: {"url": ..., "pid": ...}
+```
 
 **Recommended on machines with a desktop (Ubuntu, Raspberry Pi OS, ...):** run once on the machine
 
@@ -315,7 +327,9 @@ Then open the printed link in your local browser.
 ## 10. Working on many nodes at once
 
 All commands take **selectors**: node names, `tag:<tag>`, `all`, mesh IPs. They run over the SSH logins of section 7,
-and every one of them has `--json` for scripts and AI agents.
+and every one of them has `--json` for scripts and AI agents. A node without such a login is no dead end on a
+terminal: `exec`, `cp`, `launch` and `desktop` ask for the password, once for all nodes that need one, and keep the
+connection for the command. Scripts and agents without a terminal get the error instead of a prompt.
 
 ```sh
 meshvpn exec tag:gpu -- nvidia-smi --query-gpu=name,utilization.gpu --format=csv

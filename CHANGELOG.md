@@ -8,6 +8,23 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.32] - 2026-12-16
+
+### Added
+- Sound in `meshvpn desktop` both ways: every session gets a speaker (🔊 in the browser) and a microphone of its own;
+  🎤 sends the browser's microphone into the desktop, where programs see it as an ordinary microphone. Uses the
+  user's PulseAudio/PipeWire, or a PulseAudio of the session's own where none runs (containers with `pulseaudio`).
+- `meshvpn desktop do <node> <actions>`: the desktop for programs (test harnesses, coding agents), without a browser:
+  screenshots (PNG), clicks, typing, key combinations, windows, starting programs, resizing, recording the
+  desktop's sound and playing a WAV into its microphone; `--json` gives one result per action.
+- `meshvpn desktop <node> --json` starts the viewer in the background and prints its link, port and pid; it ends
+  10 minutes after its last browser tab closed.
+- `meshvpn exec`, `cp`, `launch` (also `--detach`), `gpu` and `net check` work on nodes without an SSH key
+  login: on a terminal they ask for the password once, use it for every node that refuses the keys (a node
+  where it doesn't work asks for its own) and keep one connection per node for the command. Without a terminal
+  (scripts, agents) nothing waits for input: the error is as before. The built-in SSH server (machines without
+  an sshd) still takes keys only.
+
 ## [0.34.31] - 2026-12-15
 
 ### Changed

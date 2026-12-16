@@ -232,6 +232,7 @@ pub fn run(dir: &Path, opts: &Opts, job_dir: Option<PathBuf>, quiet: bool) -> Re
         user: opts.user.clone().unwrap_or_else(Remote::default_user),
         socks: st.socks.is_some(),
         timeout: Duration::from_secs(60),
+        ..Default::default()
     };
 
     // Each node computes its own environment (only it knows its interface names).
@@ -480,7 +481,8 @@ fn new_id() -> String {
 }
 
 /// Starts the job in a background launcher and returns right away.
-pub fn detach(dir: &Path, args: &[String]) -> Result<Job> {
+/// `logins`: the environment variable with the password logins made for it (`Logins::hand_over`).
+pub fn detach(dir: &Path, args: &[String], logins: Option<(&str, String)>) -> Result<Job> {
     let id = new_id();
     let job_dir = jobs_dir().join(&id);
     std::fs::create_dir_all(&job_dir)?;
@@ -496,6 +498,9 @@ pub fn detach(dir: &Path, args: &[String]) -> Result<Job> {
         .stdin(Stdio::null())
         .stdout(launcher_log.try_clone()?)
         .stderr(launcher_log);
+    if let Some((name, value)) = logins {
+        cmd.env(name, value);
+    }
     crate::sys::detach(&mut cmd); // survive the terminal / agent session that started it
     let child = cmd.spawn()?;
     // Wait until the launcher has written the job (or failed while preparing).

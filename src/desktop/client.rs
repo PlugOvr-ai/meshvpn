@@ -18,8 +18,6 @@ pub struct Target {
     pub remote: Remote,
     /// "auto" (the node's choice), "system", "xfce", "mate", "cinnamon", "plain" or "screen".
     pub session: &'static str,
-    /// A shared SSH connection (a login with a password: `Remote::login`).
-    pub control: Option<std::path::PathBuf>,
 }
 
 impl Target {
@@ -31,21 +29,26 @@ impl Target {
                 user: user.map(String::from).unwrap_or_else(Remote::default_user),
                 socks: false,
                 timeout: std::time::Duration::from_secs(30),
+                ..Default::default()
             },
             session: "auto",
-            control: None,
         }
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         format!("{}@{}", self.remote.user, self.node.name)
     }
 
     /// `meshvpn desktop attach` on the node. Tests can swap in another command with
     /// MESHVPN_DESKTOP_BRIDGE (e.g. `docker exec -i box meshvpn desktop attach`).
     fn command(&self) -> tokio::process::Command {
+        self.std_command().into()
+    }
+
+    /// The same as a plain process (`desktop do`).
+    pub fn std_command(&self) -> std::process::Command {
         if let Ok(cmd) = std::env::var("MESHVPN_DESKTOP_BRIDGE") {
-            let mut c = tokio::process::Command::new("sh");
+            let mut c = std::process::Command::new("sh");
             c.arg("-c").arg(cmd);
             return c;
         }
@@ -55,9 +58,7 @@ impl Target {
         if self.session != "auto" {
             script.push_str(&format!(" --session {}", self.session));
         }
-        self.remote
-            .command_via(&self.node, &script, self.control.as_deref())
-            .into()
+        self.remote.command(&self.node, &script)
     }
 }
 
@@ -65,6 +66,25 @@ impl Target {
 pub struct Viewer {
     pub url: String,
     pub port: u16,
+    pub activity: Arc<Activity>,
+}
+
+/// Browser tabs connected, and when the last one left (a viewer in the background ends when
+/// nobody has used it for a while).
+pub struct Activity {
+    open: std::sync::atomic::AtomicUsize,
+    last: std::sync::Mutex<std::time::Instant>,
+}
+
+impl Activity {
+    fn touch(&self) {
+        *self.last.lock().unwrap() = std::time::Instant::now();
+    }
+
+    /// Nobody connected, for how long.
+    pub fn idle(&self) -> Option<std::time::Duration> {
+        (self.open.load(std::sync::atomic::Ordering::SeqCst) == 0).then(|| self.last.lock().unwrap().elapsed())
+    }
 }
 
 /// Serves the viewer for `target` in the background and returns its link. In an SSH session
@@ -86,6 +106,11 @@ pub fn start(target: Target, port: u16) -> Result<Viewer> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let url = format!("http://127.0.0.1:{port}/#{token}");
+    let activity = Arc::new(Activity {
+        open: 0.into(),
+        last: std::sync::Mutex::new(std::time::Instant::now()),
+    });
+    let act = activity.clone();
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Runtime::new() else { return };
         rt.block_on(async move {
@@ -98,25 +123,101 @@ pub fn start(target: Target, port: u16) -> Result<Viewer> {
                 sessions: std::collections::HashSet::new(),
             }));
             while let Ok((stream, _)) = listener.accept().await {
-                let (target, tokens) = (target.clone(), tokens.clone());
+                let (target, tokens, act) = (target.clone(), tokens.clone(), act.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = handle(stream, &target, &tokens).await {
+                    act.touch();
+                    if let Err(e) = handle(stream, &target, &tokens, &act).await {
                         tracing::debug!("viewer connection: {e:#}");
                     }
+                    act.touch();
                 });
             }
         });
     });
-    Ok(Viewer { url, port })
+    Ok(Viewer { url, port, activity })
+}
+
+/// How long a viewer in the background waits for a browser, and lives after the last tab
+/// closed.
+const IDLE_END: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `meshvpn desktop <node> --json`: the viewer in a process of its own (it outlives this
+/// command); returns what it wrote on start: {url, port, pid, ...}. `args`: this command's
+/// arguments for that process (it gets `--serve-to`), `env`: password logins for it.
+pub fn background(args: &[std::ffi::OsString], env: Option<(&str, String)>) -> Result<serde_json::Value> {
+    let dir = std::env::temp_dir().join(format!("meshvpn-viewer-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&dir)?;
+    let file = dir.join("viewer.json");
+    let exe = crate::update::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .arg("--serve-to")
+        .arg(&file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some((k, v)) = env {
+        cmd.env(k, v);
+    }
+    crate::sys::detach(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let result = loop {
+        if let Ok(text) = std::fs::read_to_string(&file)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            break Ok(v);
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                use std::io::Read;
+                let _ = e.read_to_string(&mut err);
+            }
+            break Err(anyhow::anyhow!("{}", err.trim().trim_start_matches("error: ")));
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break Err(anyhow::anyhow!("the viewer did not start"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// The viewer process of `background`: serves, writes its link to `file`, ends after
+/// IDLE_END without a browser.
+pub fn serve_to(target: Target, port: u16, file: &std::path::Path) -> Result<()> {
+    let (label, node, user) = (target.label(), target.node.name.clone(), target.remote.user.clone());
+    let v = start(target, port)?;
+    let info = serde_json::json!({
+        "url": v.url,
+        "port": v.port,
+        "pid": std::process::id(),
+        "node": node,
+        "user": user,
+        "desktop": label,
+        "ends": format!("{} minutes after the last browser tab closed (or kill the pid)", IDLE_END.as_secs() / 60),
+    });
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, info.to_string())?;
+    std::fs::rename(&tmp, file)?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if v.activity.idle().is_some_and(|d| d >= IDLE_END) {
+            return Ok(());
+        }
+    }
 }
 
 /// `meshvpn desktop <node>`: print the link (clickable in the terminal), open a browser only
 /// with `--open`, serve until Ctrl+C. Opening by default started an X browser under WSL.
-pub fn run(mut target: Target, port: u16, open_browser: bool) -> Result<()> {
+pub fn run(target: Target, port: u16, open_browser: bool) -> Result<()> {
     let label = target.label();
     // No key for the node: log in once now (password), every tab uses that connection.
-    if std::env::var_os("MESHVPN_DESKTOP_BRIDGE").is_none() && target.control.is_none() {
-        target.control = target.remote.login(&target.node)?;
+    if std::env::var_os("MESHVPN_DESKTOP_BRIDGE").is_none() {
+        target.remote.log_in(std::slice::from_ref(&target.node));
     }
     let v = start(target, port)?;
     println!("Desktop of {label}: {}", terminal_link(&v.url));
@@ -253,7 +354,12 @@ struct Tokens {
     sessions: std::collections::HashSet<String>,
 }
 
-async fn handle(mut stream: TcpStream, target: &Target, tokens: &std::sync::Mutex<Tokens>) -> Result<()> {
+async fn handle(
+    mut stream: TcpStream,
+    target: &Target,
+    tokens: &std::sync::Mutex<Tokens>,
+    activity: &Activity,
+) -> Result<()> {
     let head = read_head(&mut stream).await?;
     let mut lines = head.lines();
     let path = lines
@@ -348,7 +454,11 @@ async fn handle(mut stream: TcpStream, target: &Target, tokens: &std::sync::Mute
         )
         .await?;
     stream.set_nodelay(true).ok();
-    bridge(stream, target).await
+    activity.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let r = bridge(stream, target).await;
+    activity.touch();
+    activity.open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    r
 }
 
 /// One browser tab <-> `meshvpn desktop attach` on the node.
