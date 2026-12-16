@@ -1,6 +1,7 @@
 # Image for the end-to-end tests: a Linux machine with what meshvpn's features touch.
 # The meshvpn binary under test is copied into each container at runtime.
-FROM debian:stable-slim
+# Debian's official image, from its mirror on AWS (Docker Hub refuses pulls from CI runners at times).
+FROM public.ecr.aws/debian/debian:stable-slim
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       openssh-server openssh-client sudo iproute2 iputils-ping procps netcat-openbsd \
