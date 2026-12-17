@@ -31,28 +31,74 @@ fn meminfo_mb(text: &str, key: &str) -> u64 {
 
 /// Runs a command with a deadline (a hanging nvidia-smi must not stall the node).
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(cmd)
+    run_within(cmd, args, Duration::from_secs(5))
+}
+
+/// Commands started by [`run_within`] that haven't been reaped yet.
+static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The program's output if it succeeded within `limit`. A thread of its own waits for
+/// the program, also after the deadline: it is killed then and reaped as soon as it ends, so no
+/// zombies are left behind. A program stuck in its driver (a hung GPU) can't even be killed until
+/// the driver lets go: while it hangs, the same program isn't started again, so they don't pile up.
+fn run_within(cmd: &str, args: &[&str], limit: Duration) -> Option<String> {
+    {
+        let mut running = RUNNING.lock().unwrap();
+        if running.iter().any(|c| c == cmd) {
+            return None;
+        }
+        running.push(cmd.to_string());
+    }
+    let done = |cmd: &str| RUNNING.lock().unwrap().retain(|c| c != cmd);
+    let mut child = match Command::new(cmd)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                return None;
-            }
+    {
+        Ok(c) => c,
+        Err(_) => {
+            done(cmd);
+            return None;
         }
-    }
-    let out = child.wait_with_output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // Read the output alongside, so a full pipe can't block the program.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![];
+        if let Some(out) = stdout {
+            use std::io::Read;
+            let _ = out.take(1 << 20).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = cmd.to_string();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + limit;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                _ => break None,
+            }
+        };
+        if status.is_some() {
+            // Already reaped by try_wait.
+            RUNNING.lock().unwrap().retain(|c| c != &name);
+            let _ = tx.send(status);
+            return;
+        }
+        let _ = child.kill();
+        let _ = tx.send(None);
+        // Reaps it; blocks for as long as the kernel keeps it (a hung driver).
+        let _ = child.wait();
+        RUNNING.lock().unwrap().retain(|c| c != &name);
+    });
+    let status = rx.recv().ok().flatten()?;
+    let out = reader.join().ok()?;
+    status.success().then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 fn nvidia() -> (Vec<Gpu>, String, String) {
@@ -205,5 +251,54 @@ pub fn collect(userspace: bool) -> Inventory {
         gpu_driver,
         cuda,
         userspace,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A program past its deadline is killed and reaped: no zombie stays behind.
+    #[test]
+    fn deadline_leaves_no_zombie() {
+        assert_eq!(run_within("true", &[], Duration::from_secs(5)), Some(String::new()));
+        // `sleep` overruns its deadline; find its PID through /proc while it runs.
+        let t = std::time::Instant::now();
+        assert!(run_within("sleep", &["30"], Duration::from_millis(200)).is_none());
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let mine = std::process::id().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let left: Vec<String> = std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read_to_string(e.path().join("stat")).ok())
+                .filter(|st| {
+                    let f: Vec<&str> = st
+                        .rsplit_once(") ")
+                        .map(|(_, r)| r.split(' ').collect())
+                        .unwrap_or_default();
+                    st.contains("(sleep)") && f.get(1) == Some(&mine.as_str())
+                })
+                .collect();
+            if left.is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "not reaped: {left:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// While one call of a program still runs, the next one isn't started.
+    #[test]
+    fn one_at_a_time() {
+        let first = std::thread::spawn(|| run_within("sh", &["-c", "sleep 1; echo x"], Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(run_within("sh", &["-c", "echo y"], Duration::from_secs(5)).is_none());
+        assert_eq!(first.join().unwrap(), Some("x\n".into()));
+        assert_eq!(
+            run_within("sh", &["-c", "echo y"], Duration::from_secs(5)),
+            Some("y\n".into())
+        );
     }
 }

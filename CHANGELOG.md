@@ -8,6 +8,16 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.33] - 2026-12-17
+
+### Fixed
+
+- The daemon no longer leaves a defunct `nvidia-smi` behind each time the GPU driver doesn't answer
+  in time. It asks every 30 seconds for the node's GPU use; a call over its 5-second limit was killed
+  but never reaped, so a node whose driver hung piled up zombie processes (over a thousand were seen),
+  and they stayed until the daemon restarted. Now a call that runs over is killed and reaped once it
+  ends, and while one still hangs in the driver, no new one is started.
+
 ## [0.34.32] - 2026-12-16
 
 ### Added

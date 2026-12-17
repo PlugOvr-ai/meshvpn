@@ -781,6 +781,7 @@ pub fn run(want: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     if peer_pid(&unix) != Some(xvfb.id() as i32) {
         let _ = xvfb.kill();
+        let _ = xvfb.wait();
         bail!("{path} is not our Xvfb's (someone else's socket in /tmp/.X11-unix?)");
     }
     let (stream, _) = DefaultStream::from_unix_stream(unix)?;

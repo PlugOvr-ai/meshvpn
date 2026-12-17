@@ -178,6 +178,7 @@ pub fn background(args: &[std::ffi::OsString], env: Option<(&str, String)>) -> R
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
+            let _ = child.wait();
             break Err(anyhow::anyhow!("the viewer did not start"));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
