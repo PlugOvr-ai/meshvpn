@@ -296,6 +296,13 @@ def test_links_on_demand(lab):
     far2 = next(n for n in nodes if n is not a and n.name not in direct(a))
     a.mv(f"net env a {far2.name}")
     check(far2.name in direct(a), f"net env didn't open a direct path to {far2.name}")
+    # A restart after the others have given it up (0.34.33 and older dialed nobody then: no node
+    # online means no neighbours, and the hub's address is a known node's, not a bootstrap one).
+    a.stop()
+    wait(lambda: not any(n.online("a") for n in nodes if n is not a), "the others see a offline", timeout=180, interval=3)
+    a.up(env)
+    wait(lambda: any(a.online(n) for n in others), "a reconnects after its restart, without traffic", timeout=60, interval=1)
+    wait(lambda: all(a.online(n) for n in others), "a sees all nodes online again", timeout=60, interval=1)
 
 
 @test

@@ -3426,7 +3426,7 @@ impl Node {
             return self.anchors(st);
         }
         let me = self.ident.id;
-        let mut ring: Vec<NodeId> = st
+        let eligible: Vec<NodeId> = st
             .records
             .keys()
             .filter(|id| {
@@ -3435,9 +3435,18 @@ impl Node {
                     && Self::client_of(st, id).is_none()
                     && !Self::is_quiet(st, id)
             })
-            .filter(|id| self.is_online(st, id))
             .copied()
             .collect();
+        let mut ring: Vec<NodeId> = eligible.iter().filter(|id| self.is_online(st, id)).copied().collect();
+        // Nobody online, as right after a restart: no neighbours to pick from, and nobody who sees
+        // this node offline dials it. So every node with an address is wanted, until a link brings
+        // the others' state (then the usual few, and the rest close after `UNWANTED_GRACE`).
+        if ring.is_empty() {
+            return eligible
+                .into_iter()
+                .filter(|id| st.records.get(id).is_some_and(|r| !r.info.endpoints.is_empty()))
+                .collect();
+        }
         let candidates = ring.clone();
         ring.push(me);
         ring.sort();

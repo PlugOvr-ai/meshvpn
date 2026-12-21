@@ -8,6 +8,18 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.34] - 2026-12-21
+
+### Fixed
+
+- A node in a network of more than 32 nodes no longer stays alone after a restart. Such networks
+  link nodes on demand: each node keeps links to a few neighbours, picked among the nodes it sees
+  online. Right after a restart it sees nobody online, so it picked no neighbours and dialed nobody,
+  not even its bootstrap address (that is a known node's address, dialed through its record), and
+  the others, who saw it offline, didn't dial it either. All nodes stayed offline until traffic to
+  one of them happened to open a link. Now a node that sees nobody online dials every node with an
+  address; once a link brings the network's state, it keeps the usual few links.
+
 ## [0.34.33] - 2026-12-17
 
 ### Fixed
