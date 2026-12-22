@@ -8,6 +8,16 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.35] - 2026-12-22
+
+### Fixed
+
+- A desktop in the browser no longer stays empty (meshvpn's dark grey) after the screen size changed.
+  GNOME sets the virtual screen to its preferred size as it starts, and meshvpn sets it back to the
+  browser's; on an NVIDIA Jetson with software OpenGL, GNOME then didn't paint the screen again until
+  a window opened or moved. Now meshvpn has the desktop's compositor repaint the whole screen after
+  every size change (also with Xfce, MATE and Cinnamon; nothing to do without a compositor).
+
 ## [0.34.34] - 2026-12-21
 
 ### Fixed

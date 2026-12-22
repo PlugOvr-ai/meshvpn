@@ -28,6 +28,7 @@ import threading
 import time
 import traceback
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGE = "meshvpn-e2e"
@@ -2938,6 +2939,36 @@ def test_desktop_desk(lab):
           "no second session")
 
 
+def png_share(data, rgb):
+    """The share of a PNG's pixels (8-bit RGB, as meshvpn's screenshots) that have colour `rgb`."""
+    w, h = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    check(data[24:26] == bytes([8, 2]), "an 8-bit RGB PNG")
+    raw, i = b"", 8
+    while i < len(data):
+        n, kind = int.from_bytes(data[i:i + 4], "big"), data[i + 4:i + 8]
+        if kind == b"IDAT":
+            raw += data[i + 8:i + 8 + n]
+        i += 12 + n
+    raw, stride, prev, hits = zlib.decompress(raw), w * 3, bytearray(w * 3), 0
+    for y in range(h):
+        f, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for x in range(stride):
+            a = line[x - 3] if x >= 3 else 0
+            b, c = prev[x], prev[x - 3] if x >= 3 else 0
+            if f == 1:
+                line[x] = (line[x] + a) & 255
+            elif f == 2:
+                line[x] = (line[x] + b) & 255
+            elif f == 3:
+                line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        hits += sum(1 for x in range(0, stride, 3) if tuple(line[x:x + 3]) == rgb)
+        prev = line
+    return hits / (w * h)
+
+
 def desktop_from_packages(lab, name, session_cmd, terminal, prepare=None, image=IMAGE):
     """setup NAME, then that desktop by default: its session runs, a terminal of it takes typing.
     prepare: a command run first (the machine's own desktop installed as its distribution does)."""
@@ -2974,6 +3005,15 @@ def desktop_from_packages(lab, name, session_cmd, terminal, prepare=None, image=
         inside = box.sh(f"{env}; gsettings get org.gnome.desktop.lockdown disable-lock-screen", user="agent").strip()
         outside = box.sh("gsettings get org.gnome.desktop.lockdown disable-lock-screen", user="agent").strip()
         check((inside, outside) == ("true", "false"), f"the lock off in the session only: {inside}, {outside}")
+        # A new size, and nothing else changes: GNOME paints the screen again (it didn't on its
+        # own, which left only meshvpn's grey #2b2f36 - an empty desktop in the browser).
+        box.sh("rm -f /tmp/resized.png")
+        bridge = "MESHVPN_DESKTOP_BRIDGE='su agent -c \"meshvpn desktop attach\"'"
+        box.sh(f"{bridge} meshvpn desktop do box size 1280 800 wait 4 shot /tmp/resized.png", timeout=180)
+        with tempfile.TemporaryDirectory() as d:
+            run(["docker", "cp", f"{box.c}:/tmp/resized.png", d])
+            grey = png_share(pathlib.Path(d, "resized.png").read_bytes(), (0x2B, 0x2F, 0x36))
+        check(grey < 0.5, f"after a resize the desktop is {grey:.0%} meshvpn's empty grey")
     # No screen locker in a session only a browser shows (Cinnamon and GNOME have theirs built in).
     if name not in ("cinnamon", "system"):
         check(box.sh("pgrep -u agent -f 'screensaver|light-locker'", ok=False).returncode != 0, "no screen locker")

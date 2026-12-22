@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
+use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
@@ -1667,6 +1668,8 @@ struct Desk {
     /// sets its preferred size as it starts).
     wanted: Option<(u16, u16)>,
     size_fixes: Vec<Instant>,
+    /// When to have the compositor repaint everything (after a resize).
+    repaints: Vec<Instant>,
     /// The desktop session (Xfce); when it ends (log out), so does this session.
     session: Option<std::process::Child>,
     /// The machine's own screen (--screen): its size stays, and it is shared only while watched.
@@ -1842,6 +1845,7 @@ impl Desk {
             label: mode.label(),
             wanted: None,
             size_fixes: vec![],
+            repaints: vec![],
             session: None,
             screen: shared,
             monitors: vec![],
@@ -1905,6 +1909,10 @@ impl Desk {
             }
             if !self.shots.is_empty() {
                 self.take_shots();
+            }
+            if self.repaints.first().is_some_and(|t| t.elapsed() > Duration::ZERO) {
+                self.repaints.remove(0);
+                self.repaint();
             }
             if self.dirty
                 && self.clients.iter().any(|c| !c.agent)
@@ -2427,6 +2435,10 @@ impl Desk {
                 self.h = g.height.min(MAX_H);
             }
             self.prev = vec![0; self.w as usize * self.h as usize * 4];
+            // Once the compositor has caught up with the new size (GNOME's on Xvfb doesn't repaint
+            // by itself: the screen stayed empty until a window changed).
+            let now = Instant::now();
+            self.repaints = vec![now + Duration::from_millis(500), now + Duration::from_secs(2)];
             if !self.external_wm {
                 for i in 0..self.windows.len() {
                     let win = self.windows[i].win;
@@ -2469,6 +2481,30 @@ impl Desk {
                 let init = frame(S_INIT, &[self.w.to_le_bytes(), self.h.to_le_bytes()].concat());
                 self.broadcast(&init);
             }
+        }
+    }
+
+    /// Has a compositing window manager (GNOME's mutter, Xfce's, ...) paint the whole screen
+    /// again: an Expose on its overlay window, which changes nothing visible. Without one,
+    /// nothing to do (asking for the overlay window would show it).
+    fn repaint(&self) {
+        let run = || -> Result<()> {
+            let atom = self.conn.intern_atom(false, b"_NET_WM_CM_S0")?.reply()?.atom;
+            if self.conn.get_selection_owner(atom)?.reply()?.owner == x11rb::NONE {
+                return Ok(());
+            }
+            let cow = self.conn.composite_get_overlay_window(self.root)?.reply()?.overlay_win;
+            let tree = self.conn.query_tree(cow)?.reply();
+            self.conn.clear_area(true, cow, 0, 0, 0, 0)?;
+            for w in tree.map(|t| t.children).unwrap_or_default() {
+                self.conn.clear_area(true, w, 0, 0, 0, 0)?;
+            }
+            self.conn.composite_release_overlay_window(self.root)?;
+            self.conn.flush()?;
+            Ok(())
+        };
+        if let Err(e) = run() {
+            debug!("asking the compositor to repaint: {e:#}");
         }
     }
 
