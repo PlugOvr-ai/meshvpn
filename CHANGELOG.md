@@ -8,6 +8,17 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.37] - 2026-12-22
+
+### Added
+
+- In WSL, a browser on Windows reaches the mesh: meshvpn opens its SOCKS5 proxy on WSL's
+  localhost (`127.0.0.1:1055`, further networks 1056, ...), which Windows' localhost reaches. Set
+  the browser's proxy for mesh names to `socks5h://127.0.0.1:1055` and open `http://thor:9000`.
+  Every network's names work through it (`thor.home`), and a plain name only another network
+  knows too; when several networks have it (the same machine in two networks), the first that
+  answers is used. Only mesh addresses are reached through it, nothing on the internet or the LAN.
+
 ## [0.34.36] - 2026-12-22
 
 ### Fixed

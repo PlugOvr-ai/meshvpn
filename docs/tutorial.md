@@ -125,6 +125,11 @@ gpu1      100.64.166.69    online      1ms  0.13.1    direct UDP 192.168.1.160:7
 
 Every program can now use the mesh: `ping gpu1.mesh`, `ssh gpu1.mesh`, `http://gpu1.mesh:8888` …
 
+**WSL:** the mesh lives inside WSL; Windows has neither its routes nor its names. For the browser on Windows,
+meshvpn in WSL opens a SOCKS5 proxy on localhost, which Windows reaches: in the browser, send mesh names to
+`socks5h://127.0.0.1:1055` (a proxy extension with a rule for your node names and `100.64.0.0/10`, everything else as
+before) and open `http://gpu1:8888`. Every network's nodes work through it; nothing outside the mesh does.
+
 **Tags** group machines, so you can address them together later (`tag:gpu`):
 
 ```sh

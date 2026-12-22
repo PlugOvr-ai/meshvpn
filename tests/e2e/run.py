@@ -399,6 +399,37 @@ def test_two_networks(lab):
 
 
 @test
+def test_wsl_proxy(lab):
+    """In WSL a browser on Windows reaches the mesh through a SOCKS proxy on localhost: names of
+    every network (also a plain name only another network has), mesh addresses, nothing else."""
+    net_a, net_b = lab.network("a"), lab.network("b")
+    hub_a = lab.node("huba", [net_a])
+    web = lab.node("web", [net_b])
+    pc = lab.node("pc", [net_a, net_b])
+    hub_a.mv(f"init --name huba --endpoint {hub_a.c}:7870")
+    hub_a.up()
+    web.mv(f"init --name web --network lab --endpoint {web.c}:7870")
+    web.up()
+    for n in (hub_a, web):
+        n.sh("mkdir -p /srv && echo hello-$(hostname) > /srv/index.html && (cd /srv && python3 -m http.server 8000 >/dev/null 2>&1 &)")
+    pc.mv(f"join {invite(hub_a)} --name pc")
+    pc.mv(f"join {invite(web)} --name pc")
+    pc.up("MESHVPN_TEST_WSL=1")
+    run(["docker", "exec", "-d", pc.c, "sh", "-c", "MESHVPN_TEST_WSL=1 meshvpn --net lab up >> /var/log/meshvpn-lab.log 2>&1"])
+    wait(lambda: hub_a.online("pc") and web.online("pc"), "pc online in both", 60)
+    def get(url, proxy="socks5h://127.0.0.1:1055"):
+        return pc.sh(f"curl -s -m8 -x {proxy} {url}", ok=False).stdout
+    check("hello-huba" in get("http://huba:8000/"), "this network's plain name")
+    check("hello-huba" in get(f"http://{hub_a.ip()}:8000/"), "a mesh address")
+    check("hello-web" in get("http://web.lab:8000/"), "another network's name")
+    wait(lambda: "hello-web" in get("http://web:8000/"), "a plain name only another network has", 30)
+    check("hello-web" in get("http://web:8000/", "socks5h://127.0.0.1:1056"), "the other network's proxy")
+    # Not a way out of the mesh: the hub's own (non-mesh) address is refused.
+    check("hello-huba" not in get(f"http://{hub_a.net_ip(net_a)}:8000/"), "no address outside the mesh")
+    check("hello-huba" in pc.sh(f"curl -s -m8 http://{hub_a.net_ip(net_a)}:8000/", ok=False).stdout, "(reachable directly)")
+
+
+@test
 def test_two_networks_rootless(lab):
     """The same without root: a user's own two networks, both in userspace mode, ssh to each
     network's nodes through the right one."""

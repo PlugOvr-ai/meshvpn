@@ -1015,6 +1015,13 @@ pub async fn run_with(dir: PathBuf, mut cfg: Config, embedded: Option<Embedded>)
         _ => {
             tokio::spawn(node.clone().tun_loop());
             ssh_client_config(&node.dir, false);
+            // Windows has neither the mesh's routes nor its names: its programs come in through
+            // a SOCKS proxy on WSL's localhost, which Windows' localhost reaches.
+            #[cfg(target_os = "linux")]
+            // `MESHVPN_TEST_WSL=1`: also elsewhere (tests).
+            if crate::sys::wsl() || std::env::var_os("MESHVPN_TEST_WSL").is_some() {
+                tokio::spawn(crate::wsl_proxy::serve(node.clone(), node.cfg.socks_listen.clone()));
+            }
         }
     }
     if node.cfg.ssh_server != crate::config::SshServer::Never && matches!(node.io, PacketIo::Tun(_)) {

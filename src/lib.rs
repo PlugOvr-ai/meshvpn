@@ -57,6 +57,8 @@ mod sys;
 mod tui;
 mod update;
 mod userspace;
+#[cfg(target_os = "linux")]
+mod wsl_proxy;
 
 pub mod cli;
 pub mod ext;

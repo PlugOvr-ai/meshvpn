@@ -627,9 +627,9 @@ impl Stack {
     }
 }
 
-const SOCKS_OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+pub(crate) const SOCKS_OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
-async fn socks_reply(mut client: TcpStream, ok: bool) {
+pub(crate) async fn socks_reply(mut client: TcpStream, ok: bool) {
     let reply = if ok { SOCKS_OK } else { [5, 5, 0, 1, 0, 0, 0, 0, 0, 0] };
     let _ = client.write_all(&reply).await;
 }
@@ -716,7 +716,8 @@ pub async fn socks_server(node: Arc<Node>, stack: StackTx, listen: String) {
     }
 }
 
-async fn socks_client(mut c: TcpStream, node: &Node, stack: &StackTx) -> Result<()> {
+/// The greeting and CONNECT request of a SOCKS5 client (no authentication): (host, port).
+pub(crate) async fn socks_request(c: &mut TcpStream) -> Result<(String, u16)> {
     c.set_nodelay(true).ok();
     let mut head = [0u8; 2];
     c.read_exact(&mut head).await?;
@@ -753,6 +754,11 @@ async fn socks_client(mut c: TcpStream, node: &Node, stack: &StackTx) -> Result<
         _ => anyhow::bail!("bad address type"),
     };
     let port = c.read_u16().await?;
+    Ok((host, port))
+}
+
+async fn socks_client(mut c: TcpStream, node: &Node, stack: &StackTx) -> Result<()> {
+    let (host, port) = socks_request(&mut c).await?;
 
     // Mesh names and addresses go through the stack, everything else straight out.
     let mesh_ip = node.resolve(&host);
