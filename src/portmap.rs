@@ -2,12 +2,14 @@
 //! internet (and becomes an anchor for the others) without a manual port forward.
 //!
 //! Three protocols, the first that answers wins:
+//! * UPnP IGD: an SSDP search on the LAN, the router's device description over HTTP, and SOAP
+//!   calls to its WANIPConnection (or WANPPPConnection) service. FRITZ!Boxes answer this once
+//!   "Selbstständige Portfreigaben" (automatic port sharing) is allowed for the device. Tried
+//!   first because the router can be asked who holds a port: a FRITZ!Box hands out a port that
+//!   another device has (and forwards it to the latest asker), so meshvpn checks before it asks.
 //! * PCP (RFC 6887) and its predecessor NAT-PMP (RFC 6886): one UDP datagram to the gateway's
 //!   port 5351. A PCP server that only speaks NAT-PMP answers a PCP request with "unsupported
 //!   version", and the request is repeated in NAT-PMP.
-//! * UPnP IGD: an SSDP search on the LAN, the router's device description over HTTP, and SOAP
-//!   calls to its WANIPConnection (or WANPPPConnection) service. FRITZ!Boxes answer this once
-//!   "Selbstständige Portfreigaben" (automatic port sharing) is allowed for the device.
 //!
 //! Mappings are leased (an hour), renewed at half time and removed when meshvpn stops. Routers
 //! that only allow permanent forwards are not used: such a forward would stay after meshvpn is
@@ -207,17 +209,20 @@ pub async fn map(
             (proto, port, ext)
         })
         .collect();
-    let pcp_err = match pcp_map_all(SocketAddrV4::new(gw, PCP_PORT), local, &wanted, LIFETIME, seed).await {
-        Ok(mut m) => {
-            m.gateway = gw;
-            return Ok(m);
-        }
+    // UPnP first: it can say who holds a port. A FRITZ!Box grants a port another device already
+    // has (over PCP, and over UPnP after a PCP mapping) and then forwards it to the latest
+    // asker, so several nodes behind one router took 7870 from each other every half hour.
+    let upnp_err = match upnp_map_all(gw, local, &wanted, LIFETIME).await {
+        Ok(m) => return Ok(Mapping { pcp_seed: *seed, ..m }),
         Err(e) => e,
     };
-    match upnp_map_all(gw, local, ports, LIFETIME).await {
-        Ok(m) => Ok(Mapping { pcp_seed: *seed, ..m }),
-        Err(e) => Err(NoMapping::Failed(clean(&format!(
-            "UPnP: {e:#}; PCP/NAT-PMP: {pcp_err:#}"
+    match pcp_map_all(SocketAddrV4::new(gw, PCP_PORT), local, &wanted, LIFETIME, seed).await {
+        Ok(mut m) => {
+            m.gateway = gw;
+            Ok(m)
+        }
+        Err(pcp_err) => Err(NoMapping::Failed(clean(&format!(
+            "UPnP: {upnp_err:#}; PCP/NAT-PMP: {pcp_err:#}"
         )))),
     }
 }
@@ -646,7 +651,8 @@ fn upnp_error(code: u32, desc: &str) -> String {
     }
 }
 
-async fn upnp_map_all(gw: Ipv4Addr, local: Ipv4Addr, ports: &[(u8, u16)], lifetime: u32) -> Result<Mapping> {
+/// `ports`: (protocol, internal port, external port to ask for first).
+async fn upnp_map_all(gw: Ipv4Addr, local: Ipv4Addr, ports: &[(u8, u16, u16)], lifetime: u32) -> Result<Mapping> {
     let location = ssdp_search(gw, local).await?;
     let client = http()?;
     let xml = read_body(client.get(&location).send().await?).await?;
@@ -662,28 +668,49 @@ async fn upnp_map_all(gw: Ipv4Addr, local: Ipv4Addr, ports: &[(u8, u16)], lifeti
                 .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
                 .context("the router reports no external address")
         })?;
+    upnp_add_all(&client, &url, &service, external, gw, local, ports, lifetime).await
+}
+
+/// Maps `ports` over the connection service at `url`, never taking a port the router has
+/// forwarded to another device (or to another node on this one).
+#[allow(clippy::too_many_arguments)]
+async fn upnp_add_all(
+    client: &reqwest::Client,
+    url: &str,
+    service: &str,
+    external: Ipv4Addr,
+    gw: Ipv4Addr,
+    local: Ipv4Addr,
+    ports: &[(u8, u16, u16)],
+    lifetime: u32,
+) -> Result<Mapping> {
     let mut out = Mapping {
         method: "UPnP",
         gateway: gw,
         external,
         ports: vec![],
         lifetime,
-        upnp: Some((service.clone(), url.clone())),
+        upnp: Some((service.to_string(), url.to_string())),
         local,
         pcp_port: PCP_PORT,
         pcp_seed: [0; 32],
     };
-    for &(proto, port) in ports {
-        // The same port outside first; another one if a different device has it.
-        let mut tries: Vec<u16> = vec![port];
+    for &(proto, port, suggest) in ports {
+        // The port held so far (a renewal), the same port outside, then a few others.
+        let mut tries: Vec<u16> = vec![suggest, port];
         tries.extend((1..4).map(|i| port.wrapping_add(i * 1000)).filter(|p| *p > 1024));
-        let mut last = String::new();
+        tries.dedup();
+        let proto_name = if proto == TCP { "TCP" } else { "UDP" };
+        let mut last = upnp_error(718, "");
         let mut done = false;
         for ext in tries {
+            if held_by_other(client, url, service, ext, proto_name, local, port).await {
+                continue;
+            }
             let args = vec![
                 ("NewRemoteHost", String::new()),
                 ("NewExternalPort", ext.to_string()),
-                ("NewProtocol", if proto == TCP { "TCP" } else { "UDP" }.to_string()),
+                ("NewProtocol", proto_name.to_string()),
                 ("NewInternalPort", port.to_string()),
                 ("NewInternalClient", local.to_string()),
                 ("NewEnabled", "1".to_string()),
@@ -691,7 +718,7 @@ async fn upnp_map_all(gw: Ipv4Addr, local: Ipv4Addr, ports: &[(u8, u16)], lifeti
                 // Always a lease: a router that wants permanent forwards (725) is not used.
                 ("NewLeaseDuration", lifetime.to_string()),
             ];
-            match soap(&client, &url, &service, "AddPortMapping", &args).await {
+            match soap(client, url, service, "AddPortMapping", &args).await {
                 Ok(_) => {
                     out.ports.push((proto, port, ext));
                     done = true;
@@ -711,6 +738,33 @@ async fn upnp_map_all(gw: Ipv4Addr, local: Ipv4Addr, ports: &[(u8, u16)], lifeti
         }
     }
     Ok(out)
+}
+
+/// Whether the router forwards external port `ext` somewhere else than `local`:`port`. A router
+/// that can't say (no such call, an error) is asked to map it anyway.
+async fn held_by_other(
+    client: &reqwest::Client,
+    url: &str,
+    service: &str,
+    ext: u16,
+    proto: &str,
+    local: Ipv4Addr,
+    port: u16,
+) -> bool {
+    let args = vec![
+        ("NewRemoteHost", String::new()),
+        ("NewExternalPort", ext.to_string()),
+        ("NewProtocol", proto.to_string()),
+    ];
+    let Ok(body) = soap(client, url, service, "GetSpecificPortMappingEntry", &args).await else {
+        return false; // 714: nobody has it
+    };
+    let client_ip = xml_text(&body, "NewInternalClient").and_then(|c| c.parse::<Ipv4Addr>().ok());
+    let internal = xml_text(&body, "NewInternalPort").and_then(|p| p.parse::<u16>().ok());
+    match (client_ip, internal) {
+        (Some(c), Some(p)) => (c, p) != (local, port),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -908,6 +962,116 @@ mod tests {
             assert_eq!(d[0], 0);
             assert_eq!(&d[8..12], &[0, 0, 0, 0], "lifetime 0 deletes");
         }
+    }
+
+    /// A UPnP router that, like a FRITZ!Box, overwrites a port another device holds: meshvpn asks
+    /// first and takes the next free port; its own mapping is renewed in place.
+    #[tokio::test]
+    async fn upnp_skips_ports_of_other_devices() {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        type Table = HashMap<(String, String), (String, String)>;
+        let table: std::sync::Arc<std::sync::Mutex<Table>> = Default::default();
+        let other = ("192.168.1.150".to_string(), "7870".to_string());
+        for proto in ["TCP", "UDP"] {
+            table
+                .lock()
+                .unwrap()
+                .insert(("7870".into(), proto.into()), other.clone());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ctl", listener.local_addr().unwrap());
+        let t = table.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut req = vec![];
+                let mut buf = [0u8; 4096];
+                let text = loop {
+                    let n = c.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().to_string())
+                            })
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            break text;
+                        }
+                    }
+                };
+                let get = |tag: &str| xml_text(&text, tag).unwrap_or("").to_string();
+                let key = (get("NewExternalPort"), get("NewProtocol"));
+                let (status, body) = {
+                    let mut tab = t.lock().unwrap();
+                    if text.contains("#GetSpecificPortMappingEntry") {
+                        match tab.get(&key) {
+                            Some((ip, port)) => (
+                                200,
+                                format!(
+                                    "<NewInternalPort>{port}</NewInternalPort><NewInternalClient>{ip}</NewInternalClient>"
+                                ),
+                            ),
+                            None => (
+                                500,
+                                "<errorCode>714</errorCode><errorDescription>NoSuchEntryInArray</errorDescription>"
+                                    .into(),
+                            ),
+                        }
+                    } else if text.contains("#AddPortMapping") {
+                        // Overwrites whoever had it.
+                        tab.insert(key, (get("NewInternalClient"), get("NewInternalPort")));
+                        (200, String::new())
+                    } else if text.contains("#DeletePortMapping") {
+                        tab.remove(&key);
+                        (200, String::new())
+                    } else {
+                        (500, "<errorCode>401</errorCode>".into())
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = http().unwrap();
+        let svc = "urn:schemas-upnp-org:service:WANIPConnection:1";
+        let gw = Ipv4Addr::LOCALHOST;
+        let me = Ipv4Addr::new(192, 168, 1, 160);
+        let ext = Ipv4Addr::new(77, 176, 180, 110);
+        let ports = [(TCP, 7870, 7870), (UDP, 7870, 7870)];
+        let m = upnp_add_all(&client, &url, svc, ext, gw, me, &ports, 3600)
+            .await
+            .unwrap();
+        assert_eq!(m.ports, vec![(TCP, 7870, 8870), (UDP, 7870, 8870)]);
+        for proto in ["TCP", "UDP"] {
+            assert_eq!(
+                table.lock().unwrap()[&("7870".to_string(), proto.to_string())],
+                other,
+                "untouched"
+            );
+        }
+        // The renewal asks for 8870 again and keeps it.
+        let again = [(TCP, 7870, 8870), (UDP, 7870, 8870)];
+        let m2 = upnp_add_all(&client, &url, svc, ext, gw, me, &again, 3600)
+            .await
+            .unwrap();
+        assert_eq!(m2.ports, m.ports);
+        // The other device leaves: a fresh start takes 7870, its own port.
+        table.lock().unwrap().retain(|_, v| *v != other);
+        unmap(&m).await;
+        let m3 = upnp_add_all(&client, &url, svc, ext, gw, me, &ports, 3600)
+            .await
+            .unwrap();
+        assert_eq!(m3.ports, vec![(TCP, 7870, 7870), (UDP, 7870, 7870)]);
     }
 
     #[test]
