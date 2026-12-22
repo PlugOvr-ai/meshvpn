@@ -237,6 +237,13 @@ jobs:
       contents: write
     # Published only when every end-to-end test passed.
     needs: [build, macos, windows, desktop, desktop-full, e2e]
+    # macOS is paused: when GitHub has no Mac runner for the build (it cancels the job after
+    # waiting) or it fails, the release goes out without the macOS archives. Everything else must
+    # have passed.
+    if: >-
+      ${{ always() && needs.build.result == 'success' && needs.windows.result == 'success' &&
+      needs.desktop.result == 'success' && needs.desktop-full.result == 'success' &&
+      needs.e2e.result == 'success' }}
     # GitHub's own runners only: the release key must never reach a self-hosted machine.
     runs-on: ubuntu-latest
     # The release key (secret MESHVPN_RELEASE_KEY) lives in this environment, which only `v*` tags

@@ -19,18 +19,20 @@ attacker needed and what they could do.
   knows too; when several networks have it (the same machine in two networks), the first that
   answers is used. Only mesh addresses are reached through it, nothing on the internet or the LAN.
 
-## [0.34.36] - 2026-12-22
-
 ### Fixed
 
-- Several nodes behind one router no longer take the same port on it from each other. A FRITZ!Box
-  grants a port that another device already has and then forwards it to whoever asked last, so with
+- Several nodes behind one router no longer take the same port on it from each other (tagged as
+  0.34.36, which was never published: GitHub had no Mac runner for its build). A FRITZ!Box grants a port that another device already has and then forwards it to whoever asked last, so with
   thor, a desktop and a WSL machine on one LAN, all three reported "TCP 7870 + UDP 7870 open on the
   router" while only one of them could be reached from the internet, and the forward moved between
   them every half hour. meshvpn now uses UPnP first and asks the router who holds a port before it
   takes it: a port forwarded to another device (or another network's daemon on the same machine)
   is skipped and the next one taken (8870, 9870, ...). PCP/NAT-PMP is used when UPnP isn't
   available. This also ends the switch between PCP and UPnP at every renewal.
+
+### Changed
+
+- A release goes out without the macOS archives when the macOS build can't run (macOS is paused).
 
 ## [0.34.35] - 2026-12-22
 
