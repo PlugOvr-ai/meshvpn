@@ -158,14 +158,9 @@ pub fn is_root() -> bool {
 /// The account this process runs as; its number if it has no name (containers often run so).
 pub fn user_name() -> Option<String> {
     #[cfg(unix)]
-    unsafe {
-        let me = libc::geteuid();
-        let pw = libc::getpwuid(me);
-        Some(if pw.is_null() {
-            me.to_string()
-        } else {
-            std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
-        })
+    {
+        let me = unsafe { libc::geteuid() };
+        Some(user_name_of(me).unwrap_or_else(|| me.to_string()))
     }
     #[cfg(windows)]
     {
@@ -748,11 +743,18 @@ fn temporary_from_ifconfig(text: &str) -> Vec<std::net::Ipv6Addr> {
 
 /// The name of account `uid`.
 #[cfg(unix)]
+/// The account name of `uid` (getpwuid_r: safe from several threads at once, getpwuid is not).
+#[cfg(unix)]
 pub fn user_name_of(uid: u32) -> Option<String> {
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        (!pw.is_null()).then(|| std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned())
-    }
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+    (rc == 0 && !out.is_null()).then(|| {
+        unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 /// Variables the daemon took from root's proxy.env (proxy credentials): not passed on to the

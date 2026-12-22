@@ -1943,10 +1943,11 @@ fn safe_destination_as_root(dest: &Path, owner: Option<u32>) -> Result<()> {
 /// The primary group of `uid`.
 #[cfg(unix)]
 pub(crate) fn gid_of(uid: u32) -> u32 {
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() { uid } else { (*pw).pw_gid }
-    }
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc == 0 && !out.is_null() { pw.pw_gid } else { uid }
 }
 
 #[cfg(test)]

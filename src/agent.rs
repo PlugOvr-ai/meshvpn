@@ -371,6 +371,19 @@ impl Remote {
     /// The account ssh logs in with for `node` when no user is given (`ssh -G`: User lines
     /// of ~/.ssh/config, else the local account).
     pub fn ssh_config_user(node: &str) -> String {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+        if let Some(u) = SEEN.lock().unwrap().get_or_insert_default().get(node) {
+            return u.clone();
+        }
+        let u = Self::ask_ssh_config(node);
+        SEEN.lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(node.to_string(), u.clone());
+        u
+    }
+
+    fn ask_ssh_config(node: &str) -> String {
         std::process::Command::new("ssh")
             .args(["-G", &format!("{node}.{}", crate::networks::current_suffix())])
             .output()
