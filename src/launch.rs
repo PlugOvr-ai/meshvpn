@@ -229,7 +229,7 @@ pub fn run(dir: &Path, opts: &Opts, job_dir: Option<PathBuf>, quiet: bool) -> Re
             .ok_or_else(|| anyhow!("no nodes"))?,
     };
     let remote = Remote {
-        user: opts.user.clone().unwrap_or_else(Remote::default_user),
+        user: opts.user.clone().unwrap_or_default(),
         socks: st.socks.is_some(),
         timeout: Duration::from_secs(60),
         ..Default::default()

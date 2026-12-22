@@ -1734,6 +1734,13 @@ def test_exec_cp(lab):
     want = sha(ctl, "proj", user="agent")
     for g in (g1, g2):
         check(sha(g, "/home/agent/runs/proj") == want, f"upload to {g.name} corrupted")
+    # `node:~` is the home directory there (not a directory named `~`), both directions.
+    ctl.mv("cp ./proj/src/t.py g1:~", user="agent")
+    ctl.mv("cp ./proj/src g1:~/tilde/", user="agent")
+    check(g1.sh("cat /home/agent/t.py /home/agent/tilde/src/t.py") == "print(1)\nprint(1)\n"
+          and g1.sh("test -e '/home/agent/~' && echo bad || echo ok").strip() == "ok", "cp to node:~")
+    ctl.mv("cp g1:~/tilde ./fromhome", user="agent")
+    check(ctl.sh("cat fromhome/tilde/src/t.py", user="agent") == "print(1)\n", "cp from node:~/...")
     ctl.mv("exec tag:gpu -- 'hostname > runs/proj/host.txt'", user="agent")
     ctl.mv("cp tag:gpu:/home/agent/runs/proj/host.txt ./out", user="agent")
     for g in ("g1", "g2"):

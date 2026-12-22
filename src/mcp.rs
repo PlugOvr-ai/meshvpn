@@ -219,7 +219,7 @@ fn remote(st: &crate::node::Status, args: &Value, timeout: u64) -> Remote {
             .get("user")
             .and_then(Value::as_str)
             .map(String::from)
-            .unwrap_or_else(Remote::default_user),
+            .unwrap_or_default(),
         socks: st.socks.is_some(),
         timeout: Duration::from_secs(args.get("timeout_s").and_then(Value::as_u64).unwrap_or(timeout)),
         ..Default::default()

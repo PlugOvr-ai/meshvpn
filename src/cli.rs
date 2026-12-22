@@ -1688,7 +1688,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                 let st = agent::status(&dir)?;
                 let group = agent::select(&agent::nodes(&st), &opts.selectors)?;
                 let remote = agent::Remote {
-                    user: opts.user.clone().unwrap_or_else(agent::Remote::default_user),
+                    user: opts.user.clone().unwrap_or_default(),
                     socks: st.socks.is_some(),
                     ..Default::default()
                 };
@@ -1870,7 +1870,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                 targets.retain(|n| n.online);
             }
             let remote = agent::Remote {
-                user: user.unwrap_or_else(agent::Remote::default_user),
+                user: user.unwrap_or_default(), // each node's default login
                 socks: st.socks.is_some(),
                 timeout: std::time::Duration::from_secs(timeout),
                 ..Default::default()
@@ -1893,7 +1893,7 @@ fn real_main(cli: Cli) -> Result<i32> {
             let st = agent::status(&dir)?;
             let all = agent::nodes(&st);
             let remote = agent::Remote {
-                user: user.unwrap_or_else(agent::Remote::default_user),
+                user: user.unwrap_or_default(), // each node's default login
                 socks: st.socks.is_some(),
                 timeout: std::time::Duration::from_secs(timeout),
                 ..Default::default()
@@ -3606,7 +3606,7 @@ fn gpu_cmd(dir: &Path, cmd: GpuCmd, json: bool) -> Result<i32> {
     let all = agent::nodes(&st);
     let logins = agent::Logins::default(); // a password asked once serves every node
     let remote = |user: Option<String>| agent::Remote {
-        user: user.unwrap_or_else(agent::Remote::default_user),
+        user: user.unwrap_or_default(),
         socks: st.socks.is_some(),
         timeout: std::time::Duration::from_secs(60),
         logins: logins.clone(),

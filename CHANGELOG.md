@@ -8,6 +8,16 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.38] - 2026-12-22
+
+### Fixed
+- `meshvpn cp file node:~` put the file into a directory named `~` in the home directory instead
+  of the home directory itself; `node:~/dir` likewise, also for downloads. `~` now means the home
+  directory of the account logged in on the node.
+- `meshvpn cp`, `exec`, `launch`, `gpu` and the MCP tools log in as each node's own default user
+  without `-u`, as `meshvpn ssh` does (a `User` in ~/.ssh/config, else the user the node announces,
+  `meshvpn ssh default-user`), instead of always the local account name.
+
 ## [0.34.37] - 2026-12-22
 
 ### Added

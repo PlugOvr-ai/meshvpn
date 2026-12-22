@@ -4,7 +4,7 @@
 //! itself, and running the same command again continues too. The other side needs only a POSIX
 //! shell, find, stat, tar, tail, cat (Linux, macOS).
 
-use super::{NodeView, Progress, Remote, RunResult, sh_quote, split_path};
+use super::{NodeView, Progress, Remote, RunResult, sh_path, sh_quote, split_path};
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -498,7 +498,7 @@ fn upload_once(
     } else {
         let script = format!(
             "cd {} 2>/dev/null || exit 0\n{}\nfind {} -type f -exec stat $o \"$f\" {{}} + 2>/dev/null\nexit 0",
-            sh_quote(dest),
+            sh_path(dest),
             stat_fmt("%s %Y %n", "%z %m %N"),
             roots.iter().map(|r| sh_quote(&dot(r))).collect::<Vec<_>>().join(" ")
         );
@@ -554,7 +554,7 @@ fn upload_once(
             }
             b.finish().map_err(|e| e.to_string())
         });
-        let script = format!("mkdir -p {d} && tar -C {d} -xf -", d = sh_quote(dest));
+        let script = format!("mkdir -p {d} && tar -C {d} -xf -", d = sh_path(dest));
         let o = run_watched(
             remote.command(n, &script),
             Some(Box::new(tally.reader(reader))),
@@ -587,7 +587,7 @@ fn upload_once(
         let script = format!(
             "mkdir -p {d} && cd {d} && {clean}cat >> {p} && [ \"$(wc -c < {p} | tr -d ' ')\" = {size} ] && \
              chmod {mode:o} {p} && TZ=UTC0 touch -t {stamp} {p} && mv -f -- {p} {name}",
-            d = sh_quote(&join_dir(dest, rel_dir)),
+            d = sh_path(&join_dir(dest, rel_dir)),
             size = e.size,
             mode = e.mode,
             stamp = touch_stamp(e.mtime),
@@ -728,7 +728,7 @@ fn download_once(
 ) -> Result<(), Failed> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (parent, name) = split_path(source);
-    let cd = format!("cd {} || exit 1", sh_quote(&parent));
+    let cd = format!("cd {} || exit 1", sh_path(&parent));
     let script = format!(
         "{cd}\n{}\nfind -H {} -exec stat $o \"$f\" {{}} +",
         stat_fmt("%F|%s|%Y|%a|%n", "%HT|%z|%m|%Lp|%N"),
@@ -883,6 +883,32 @@ fn download_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_on_the_node() {
+        // `node:~` is the home directory there, not a directory named `~`.
+        let remote = |s: &str| match super::super::parse_place(s) {
+            super::super::Place::Remote(_, p) => p,
+            super::super::Place::Local(_) => panic!("{s} is remote"),
+        };
+        assert_eq!(remote("pc:~"), "~/.");
+        assert_eq!(remote("pc:~/"), "~/.");
+        assert_eq!(remote("pc:~/videos"), "~/videos");
+        assert_eq!(sh_path("~/."), "~/.");
+        assert_eq!(sh_path("~/my videos"), "~/'my videos'");
+        assert_eq!(sh_path("~"), "~");
+        assert_eq!(sh_path("~bob/x"), "'~bob/x'");
+        assert_eq!(sh_path("/data/x"), "/data/x");
+        assert_eq!(sh_path(&join_dir("~/.", "a")), "~/./a");
+        let (parent, name) = split_path("~/.");
+        assert_eq!((parent.as_str(), name.as_str()), ("~", "."));
+        let o = std::process::Command::new("sh")
+            .args(["-c", &format!("echo {}", sh_path("~/my videos"))])
+            .env("HOME", "/h")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "/h/my videos");
+    }
 
     #[test]
     fn stamps() {

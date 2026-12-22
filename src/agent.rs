@@ -234,6 +234,19 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Quotes a path for the shell on the node, leaving a leading `~` to the shell there: `~/x`
+/// means the home directory of the account logged in on the node, not a directory named `~`.
+pub fn sh_path(p: &str) -> String {
+    match p.strip_prefix('~') {
+        Some("") => "~".into(),
+        Some(rest) if rest.starts_with('/') => match rest.trim_start_matches('/') {
+            "" => "~/".into(),
+            r => format!("~/{}", sh_quote(r)),
+        },
+        _ => sh_quote(p),
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Remote {
     pub user: String,
@@ -328,13 +341,18 @@ impl Remote {
         c
     }
 
-    /// `user@node.mesh`, or just `node.mesh` without a user (ssh's own config decides).
+    /// `user@node.mesh`; without a user (no -u) the node's own default (`login_user_for`).
     fn destination(&self, node: &NodeView) -> String {
+        let user = if self.user.is_empty() {
+            Self::login_user_for(node)
+        } else {
+            self.user.clone()
+        };
         // Never let a user name turn into an ssh option (it may come from the network).
-        if self.user.is_empty() || !crate::proto::valid_user(&self.user) {
+        if user.is_empty() || !crate::proto::valid_user(&user) {
             format!("{}.{}", node.name, crate::networks::current_suffix())
         } else {
-            format!("{}@{}.{}", self.user, node.name, crate::networks::current_suffix())
+            format!("{user}@{}.{}", node.name, crate::networks::current_suffix())
         }
     }
 
@@ -631,12 +649,25 @@ pub fn parse_place(s: &str) -> Place {
             _ => return Place::Local(s.into()),
         },
     };
-    let path = if path.is_empty() { "." } else { path };
+    // `node:~` is the home directory there (`~/.`: a directory, also for a download).
+    let path = match path {
+        "" => ".",
+        "~" | "~/" => "~/.",
+        p => p,
+    };
     Place::Remote(sel.split(',').map(String::from).collect(), path.into())
 }
 
 fn split_path(p: &str) -> (String, String) {
     let p = p.trim_end_matches('/');
+    // A directory itself (`~/.`, `~`): its contents, from inside it.
+    if let Some(dir) = p
+        .strip_suffix("/.")
+        .filter(|d| !d.is_empty())
+        .or((p == "~").then_some(p))
+    {
+        return (dir.to_string(), ".".into());
+    }
     let path = Path::new(if p.is_empty() { "/" } else { p });
     let parent = path
         .parent()
