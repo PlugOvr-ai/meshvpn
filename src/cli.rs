@@ -842,6 +842,15 @@ pub fn main() {
     };
     let json = cli.json;
     let base = cli.dir.clone().unwrap_or_else(config::default_dir);
+    // Before anything in it is read.
+    #[cfg(windows)]
+    if sys::is_root()
+        && base == Path::new(config::SYSTEM_DIR)
+        && let Err(e) = sys::set_aside_planted(&base)
+    {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
     let chosen = cli.net.is_some();
     let result = match (chosen, node_elsewhere(&base, &cli)) {
         // Named as a node of a further network (`gpu1.lab.mesh`): there right away.
@@ -4441,7 +4450,7 @@ fn install_windows(dir: &Path) -> Result<()> {
         esc(&log.display().to_string())
     );
     // Task Scheduler wants UTF-16 with a byte order mark.
-    let file = std::env::temp_dir().join("meshvpn-task.xml");
+    let file = dir.join("meshvpn-task.xml");
     let mut bytes = vec![0xff, 0xfe];
     bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
     std::fs::write(&file, bytes)?;

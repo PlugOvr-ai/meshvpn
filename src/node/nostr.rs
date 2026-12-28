@@ -22,6 +22,9 @@ use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+const MAX_MESSAGE: usize = 64 * 1024;
 
 /// Relays used when the configuration names none: large public ones, run by different people.
 pub const DEFAULT_RELAYS: &[&str] = &[
@@ -117,19 +120,24 @@ pub(super) fn event(place: &Place, value: &[u8], created_at: u64) -> serde_json:
 }
 
 /// An event's value and time, if it is a correctly signed entry at `place`.
-pub(super) fn check(ev: &serde_json::Value, place: &Place) -> Option<(Vec<u8>, u64)> {
+#[cfg(test)]
+fn check(ev: &serde_json::Value, place: &Place) -> Option<(Vec<u8>, u64)> {
+    check_at(ev, &place.pubkey(), &place.d())
+}
+
+/// `check` with the place's key and tag worked out already.
+fn check_at(ev: &serde_json::Value, place_key: &str, d: &str) -> Option<(Vec<u8>, u64)> {
     let pubkey = ev.get("pubkey")?.as_str()?;
     let kind = ev.get("kind")?.as_u64()?;
     let created_at = ev.get("created_at")?.as_u64()?;
     let tags = ev.get("tags")?;
     let content = ev.get("content")?.as_str()?;
-    if kind != KIND || pubkey != place.pubkey() {
+    if kind != KIND || pubkey != place_key {
         return None;
     }
-    let d = place.d();
     let has_d = tags.as_array()?.iter().any(|t| {
         t.as_array().is_some_and(|t| {
-            t.first().and_then(|v| v.as_str()) == Some("d") && t.get(1).and_then(|v| v.as_str()) == Some(&d)
+            t.first().and_then(|v| v.as_str()) == Some("d") && t.get(1).and_then(|v| v.as_str()) == Some(d)
         })
     });
     if !has_d {
@@ -293,7 +301,7 @@ async fn http_connect(proxy: &str, auth: Option<&str>, target: &str) -> Result<t
     match status.split_whitespace().nth(1) {
         Some("200") => Ok(s),
         Some("407") => bail!("proxy {proxy} wants a login (407)"),
-        _ => bail!("proxy {proxy} refused: {status}"),
+        _ => bail!("proxy {proxy} refused: {}", crate::portmap::clean(&status)),
     }
 }
 
@@ -342,7 +350,11 @@ async fn connect(url: &str, socks: Option<String>) -> Result<Ws> {
     } else {
         Box::pin(tcp)
     };
-    let (ws, _) = tokio_tungstenite::client_async(url, stream)
+    // Entries are small: a relay can't make us hold large messages.
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE));
+    let (ws, _) = tokio_tungstenite::client_async_with_config(url, stream, Some(limits))
         .await
         .with_context(|| format!("WebSocket with {url}"))?;
     Ok(ws)
@@ -405,9 +417,9 @@ async fn put_one(url: &str, socks: Option<String>, place: &Place, ev: &serde_jso
                     send(&mut ws, serde_json::json!(["EVENT", ev])).await?;
                     continue;
                 }
-                bail!("{url} refused: {why}");
+                bail!("{url} refused: {}", crate::portmap::clean(&why));
             }
-            "NOTICE" => debug!("nostr: {url}: {}", text(&m, 1)),
+            "NOTICE" => debug!("nostr: {url}: {}", crate::portmap::clean(text(&m, 1))),
             _ => {}
         }
     }
@@ -417,9 +429,10 @@ async fn put_one(url: &str, socks: Option<String>, place: &Place, ev: &serde_jso
 /// The newest entry per place at one relay.
 async fn get_one(url: &str, socks: Option<String>, places: &[Place]) -> Result<Vec<Option<(Vec<u8>, u64)>>> {
     let mut ws = connect(url, socks).await?;
-    let filters: Vec<serde_json::Value> = places
+    let at: Vec<(String, String)> = places.iter().map(|p| (p.pubkey(), p.d())).collect();
+    let filters: Vec<serde_json::Value> = at
         .iter()
-        .map(|p| serde_json::json!({"kinds": [KIND], "authors": [p.pubkey()], "#d": [p.d()], "limit": 1}))
+        .map(|(key, d)| serde_json::json!({"kinds": [KIND], "authors": [key], "#d": [d], "limit": 1}))
         .collect();
     let sub = hex(&crate::keys::random32()[..8]);
     let req = |sub: &str| {
@@ -431,12 +444,18 @@ async fn get_one(url: &str, socks: Option<String>, places: &[Place]) -> Result<V
     let mut out: Vec<Option<(Vec<u8>, u64)>> = vec![None; places.len()];
     let mut challenge: Option<String> = None;
     let mut retried = false;
+    // One entry per place was asked for; a relay that keeps sending isn't listened to for long.
+    let mut events = 0;
     while let Some(m) = recv(&mut ws).await {
         match text(&m, 0) {
             "EVENT" if text(&m, 1) == sub => {
+                events += 1;
+                if events > 2 * places.len() + 16 {
+                    return Ok(out);
+                }
                 let Some(ev) = m.get(2) else { continue };
-                for (i, p) in places.iter().enumerate() {
-                    if let Some((v, at)) = check(ev, p)
+                for (i, (key, d)) in at.iter().enumerate() {
+                    if let Some((v, at)) = check_at(ev, key, d)
                         && out[i].as_ref().is_none_or(|(_, t)| at > *t)
                     {
                         out[i] = Some((v, at));
@@ -467,9 +486,9 @@ async fn get_one(url: &str, socks: Option<String>, places: &[Place]) -> Result<V
                     send(&mut ws, req(&sub)).await?;
                     continue;
                 }
-                bail!("{url} refused: {why}");
+                bail!("{url} refused: {}", crate::portmap::clean(&why));
             }
-            "NOTICE" => debug!("nostr: {url}: {}", text(&m, 1)),
+            "NOTICE" => debug!("nostr: {url}: {}", crate::portmap::clean(text(&m, 1))),
             _ => {}
         }
     }

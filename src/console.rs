@@ -6,7 +6,10 @@
 //! Switching: Alt+0..9 / Alt+←→, or Ctrl+B then 0..9, n, p, w (close), d (desktop link).
 
 use anyhow::Result;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -22,9 +25,24 @@ use std::time::{Duration, Instant};
 
 use crate::agent::{self, NodeView, Remote};
 
+/// What a program in a shell puts on the clipboard (OSC 52: vim, tmux...), for our own terminal.
+#[derive(Default)]
+struct Clipboard(Option<Vec<u8>>);
+
+const MAX_CLIPBOARD: usize = 1 << 20;
+
+impl vt100::Callbacks for Clipboard {
+    // (the parser lets only selector letters and base64 through)
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        if ty.len() <= 16 && data.len() <= MAX_CLIPBOARD {
+            self.0 = Some([b"\x1b]52;", ty, b";", data, b"\x07"].concat());
+        }
+    }
+}
+
 struct Shell {
     title: String,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<vt100::Parser<Clipboard>>>,
     master: OwnedFd,
     writer: std::fs::File,
     child: std::process::Child,
@@ -57,7 +75,12 @@ impl Shell {
         }
         let child = cmd.spawn()?;
         drop(cmd);
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 5000)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+            rows,
+            cols,
+            5000,
+            Clipboard::default(),
+        )));
         let exited = Arc::new(AtomicBool::new(false));
         let mut reader = std::fs::File::from(master.try_clone()?);
         let (p, ex) = (parser.clone(), exited.clone());
@@ -163,7 +186,10 @@ pub fn run(dir: &Path, user: Option<String>) -> Result<()> {
     };
     app.refresh();
     let mut terminal = ratatui::init();
+    // Pasted text comes in one piece, not as keys typed one by one (each line's end an Enter).
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let r = app.run(&mut terminal);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     r
 }
@@ -206,13 +232,33 @@ impl App {
                     s.resize(rows, cols);
                 }
             }
-            if event::poll(Duration::from_millis(30))? {
+            self.clipboard()?;
+            // All that is there before the screen is drawn again.
+            let mut wait = Duration::from_millis(30);
+            let started = Instant::now();
+            while !self.quit && started.elapsed() < Duration::from_millis(100) && event::poll(wait)? {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
                     Event::Paste(text) => self.paste(&text),
                     _ => {}
                 }
                 self.dirty.store(true, Ordering::Relaxed);
+                wait = Duration::ZERO;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the shell in front copied goes to our terminal; the others' is dropped.
+    fn clipboard(&mut self) -> Result<()> {
+        for (i, s) in self.shells.iter().enumerate() {
+            let copied = s.parser.lock().unwrap().callbacks_mut().0.take();
+            if let Some(b) = copied
+                && i + 1 == self.tab
+            {
+                let mut out = std::io::stdout();
+                out.write_all(&b)?;
+                out.flush()?;
             }
         }
         Ok(())
@@ -249,12 +295,11 @@ impl App {
             if self.command(k.code) {
                 return;
             }
-            if let Some(s) = self.current() {
-                s.send(&[2]); // Ctrl+B Ctrl+B: a literal Ctrl+B
+            if k.code == KeyCode::Esc {
+                return;
             }
-            return;
-        }
-        if ctrl && k.code == KeyCode::Char('b') {
+            // Ctrl+B Ctrl+B: a literal Ctrl+B. Any other key was meant for the shell.
+        } else if ctrl && k.code == KeyCode::Char('b') {
             self.prefix = true;
             return;
         }
@@ -364,7 +409,7 @@ impl App {
 
     fn paste(&mut self, text: &str) {
         if let Some((label, mut input)) = self.prompt.take() {
-            input.push_str(text);
+            input.extend(text.chars().filter(|c| !c.is_control()));
             self.prompt = Some((label, input));
             return;
         }

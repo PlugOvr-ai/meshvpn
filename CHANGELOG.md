@@ -8,6 +8,52 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.40] - 2026-12-28
+
+The less urgent findings of the security audit behind 0.34.39. Old and new versions work together.
+
+### Security
+
+- Volumes: a node of a volume could slow down or block the others with extreme file lists (very deep
+  directories, huge removals), and one with a damaged or changed disk could pass wrong data on.
+  Lists have limits now, and every chunk read from another node is checked; a wrong one is fetched
+  from the next node that has it.
+- Shared files and volumes: a machine that connected and then said nothing could use up a node's
+  connections. Waiting ones are limited in time and number.
+- LAN devices: a member could name a device like another node's (`nas`) or give it the same address
+  and so get its traffic. A name and an address now stay with the node that had them first.
+- A member could make other nodes connect to addresses of its choice again and again (through its
+  record or the rendezvous). Addresses where no meshvpn answers are left alone after a few tries,
+  and mesh addresses written in IPv6 form are no longer tried as internet addresses.
+- A client whose time was up could still use its invite for a new entry in the member list of a node
+  that hadn't heard of it. It is turned away now.
+- Nostr relays: what a relay sends is limited in size and number, and its error messages can't put
+  control characters on your terminal. The same goes for answers to `meshvpn net why`, GPU
+  reservations, and window titles and messages in `meshvpn desktop`.
+- A local user could keep the daemon's control socket busy, or make the node send its record to the
+  whole network many times a second with GPU reservations. Both are limited.
+- `meshvpn desktop --screen`: "View only" set at the screen holds when the viewer connects again (for
+  an hour), long names no longer push the buttons off the bar, and a viewer can't change the name
+  shown there.
+- `meshvpn desktop`: the viewer's address was readable for other users of the same machine for a
+  moment (`--json`). Uploads never follow a link planted in the target directory.
+- Windows: other users can no longer pose as meshvpn's control pipe, and a `C:\ProgramData\meshvpn`
+  they made before meshvpn was installed is moved aside instead of being used.
+- iPhone app: joining a network after leaving another starts with new keys.
+- Releases: the tools used for a build have fixed versions, and none from elsewhere runs in the job
+  that holds the release key.
+
+### Fixed
+
+- `meshvpn ban <name>` with several nodes of that name asks which one, instead of banning all.
+- `meshvpn exec` and others name every node a password is for before asking for it.
+- A file replaced by an upload in `meshvpn desktop` keeps its permissions.
+- `meshvpn console`: pasted text arrives in one piece. Before, it was typed key by key: slow, every
+  line ran at once, and in the node list the letters were taken as commands. What vim or tmux
+  copy reaches your terminal's clipboard, and a key after an accidental Ctrl+B is no longer lost.
+- The README says what the operators of Nostr relays can see, and what to do when `@` or brackets
+  don't come through in the console on a Mac.
+
 ## [0.34.39] - 2026-12-28
 
 Update every node soon: the first entry lets a node you copy from write to your machine. **Nodes

@@ -78,7 +78,8 @@ final class Tunnel: ObservableObject {
         let p = NETunnelProviderProtocol()
         p.providerBundleIdentifier = Self.extensionID
         p.serverAddress = "meshvpn"
-        p.providerConfiguration = ["invite": invite.trimmingCharacters(in: .whitespacesAndNewlines), "name": name]
+        p.providerConfiguration = ["invite": invite.trimmingCharacters(in: .whitespacesAndNewlines), "name": name,
+                                   "join": UUID().uuidString]
         m.protocolConfiguration = p
         m.localizedDescription = "meshvpn"
         m.isEnabled = true

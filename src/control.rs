@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -294,6 +296,8 @@ async fn serve_unix(node: Arc<Node>, path: PathBuf) {
     };
     crate::sys::set_mode(&path, 0o666).ok();
     let me = unsafe { libc::geteuid() };
+    // Any local user may connect: each only so often at a time.
+    let open: Arc<std::sync::Mutex<HashMap<u32, usize>>> = Arc::default();
     loop {
         // An error here is mostly "too many open files": that passes, and ending the loop
         // would leave the daemon deaf to `meshvpn` until it is restarted.
@@ -302,13 +306,56 @@ async fn serve_unix(node: Arc<Node>, path: PathBuf) {
             continue;
         };
         let cred = stream.peer_cred().ok();
+        let uid = cred.map_or(u32::MAX, |c| c.uid());
+        let slot = if uid == 0 || uid == me {
+            None
+        } else {
+            let mut o = open.lock().unwrap();
+            let n = o.entry(uid).or_default();
+            if *n >= MAX_PER_USER {
+                let _ = stream.try_write(b"{\"error\":{\"message\":\"too many meshvpn commands of yours at once\"}}\n");
+                continue;
+            }
+            *n += 1;
+            Some(Slot(open.clone(), uid))
+        };
         let caller = crate::ext::Caller {
             privileged: cred.is_some_and(|c| c.uid() == 0 || c.uid() == me),
             user: cred.and_then(|c| crate::sys::user_name_of(c.uid())),
         };
-        tokio::spawn(handle(node.clone(), stream, caller));
+        let node = node.clone();
+        tokio::spawn(async move {
+            handle(node, stream, caller).await;
+            drop(slot);
+        });
     }
 }
+
+/// Connections of one user (not root's, not our own) at a time.
+#[cfg(unix)]
+const MAX_PER_USER: usize = 64;
+
+/// One of a user's connections, until dropped.
+#[cfg(unix)]
+struct Slot(Arc<std::sync::Mutex<HashMap<u32, usize>>>, u32);
+
+#[cfg(unix)]
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut o = self.0.lock().unwrap();
+        if let Some(n) = o.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                o.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Read and write on the pipe: FILE_GENERIC_READ | FILE_GENERIC_WRITE without
+/// FILE_CREATE_PIPE_INSTANCE.
+#[cfg(windows)]
+const PIPE_ACCESS: u32 = 0x12019b;
 
 /// Windows: every local user may connect (like the Unix socket's 0666); administrators
 /// (elevated processes) may change things.
@@ -321,8 +368,12 @@ async fn serve_pipe(node: Arc<Node>, path: PathBuf) {
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 
     let name = path.to_string_lossy().into_owned();
-    // SYSTEM and administrators: everything; authenticated users: read and write.
-    let sddl: Vec<u16> = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)\0".encode_utf16().collect();
+    // SYSTEM and administrators: everything; authenticated users: read and write, but not make
+    // further instances of the pipe (which "generic write" includes: they'd get requests meant
+    // for us).
+    let sddl: Vec<u16> = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;{PIPE_ACCESS:#x};;;AU)\0")
+        .encode_utf16()
+        .collect();
     // Lives as long as the daemon (never freed); kept as a number so the future stays Send.
     let sd = {
         let mut sd = std::ptr::null_mut();
@@ -349,15 +400,21 @@ async fn serve_pipe(node: Arc<Node>, path: PathBuf) {
         }
     };
     let mut first = true;
+    let mut warned = false;
     loop {
         let server = match create(first) {
             Ok(s) => s,
             Err(e) => {
-                warn!("control pipe {name}: {e}");
-                return;
+                // Someone else has the name (then until they are gone), or a shortage that passes.
+                if !std::mem::replace(&mut warned, true) {
+                    warn!("control pipe {name}: {e} - trying again");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
             }
         };
         first = false;
+        warned = false;
         if server.connect().await.is_err() {
             continue;
         }
@@ -376,7 +433,13 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin + Send>(node: Arc<Node>, strea
     let (r, mut w) = tokio::io::split(stream);
     let mut line = String::new();
     // Any local user may connect: one request line, at most 1 MB.
-    if BufReader::new(r.take(1 << 20)).read_line(&mut line).await.is_err() {
+    // Soon: a connection that says nothing isn't kept.
+    let mut r = BufReader::new(r.take(1 << 20));
+    let read = r.read_line(&mut line);
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), read).await,
+        Ok(Ok(_))
+    ) {
         return;
     }
     let resp = match serde_json::from_str::<Request>(&line) {
@@ -774,34 +837,79 @@ fn lease_reply(r: anyhow::Result<crate::proto::Lease>) -> Response {
 pub fn is_running(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        std::os::unix::net::UnixStream::connect(socket_path(dir)).is_ok()
+        let path = socket_path(dir);
+        (ours(&path, dir) && std::os::unix::net::UnixStream::connect(path).is_ok())
             || old_socket_path(dir).is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
     }
     #[cfg(windows)]
     {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(socket_path(dir))
-            .is_ok()
+        open_pipe(&socket_path(dir)).is_ok()
     }
 }
 
+/// A socket in the shared temporary directory (a deep `dir`, see `socket_path`) may be anyone's:
+/// only root's, our own, or the owner's of `dir` counts.
 #[cfg(unix)]
-async fn connect(path: &Path) -> std::io::Result<UnixStream> {
+fn ours(path: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !path.starts_with(std::env::temp_dir()) || path.starts_with(dir) {
+        return true;
+    }
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return true; // not there: connecting says so
+    };
+    let uid = m.uid();
+    uid == 0 || uid == unsafe { libc::geteuid() } || std::fs::metadata(dir).is_ok_and(|d| d.uid() == uid)
+}
+
+#[cfg(unix)]
+async fn connect(path: &Path, dir: &Path) -> std::io::Result<UnixStream> {
+    if !ours(path, dir) {
+        return Err(std::io::Error::other(format!(
+            "{} belongs to another user, not to meshvpn",
+            path.display()
+        )));
+    }
     UnixStream::connect(path).await
+}
+
+/// Opens the pipe with the rights every user has on it.
+#[cfg(windows)]
+fn open_pipe(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION};
+    std::fs::OpenOptions::new()
+        .access_mode(PIPE_ACCESS)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        // Whoever answers can't act as us.
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(path)
 }
 
 /// The pipe; all instances busy for a moment means wait and retry.
 #[cfg(windows)]
-async fn connect(path: &Path) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+async fn connect(path: &Path, dir: &Path) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     const ERROR_PIPE_BUSY: i32 = 231;
     for _ in 0..50 {
-        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+        match open_pipe(path) {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await
             }
-            r => return r,
+            Err(e) => return Err(e),
+            Ok(f) => {
+                // The system's daemon runs as SYSTEM or an administrator: no other user's
+                // program may pose as it while it is stopped.
+                if dir.starts_with(crate::config::SYSTEM_DIR) && !crate::sys::pipe_of_admins(f.as_raw_handle()) {
+                    return Err(std::io::Error::other(
+                        "the control pipe belongs to another user, not to meshvpn",
+                    ));
+                }
+                // SAFETY: a pipe opened for overlapped I/O, handed over.
+                return unsafe {
+                    tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(f.into_raw_handle())
+                };
+            }
         }
     }
     Err(std::io::Error::other("meshvpn's control pipe is busy"))
@@ -809,10 +917,10 @@ async fn connect(path: &Path) -> std::io::Result<tokio::net::windows::named_pipe
 
 pub async fn request(dir: &Path, req: &Request) -> Result<Response> {
     let path = socket_path(dir);
-    let stream = connect(&path).await;
+    let stream = connect(&path, dir).await;
     #[cfg(unix)]
     let stream = match (stream, old_socket_path(dir)) {
-        (Err(e), Some(old)) => connect(&old).await.map_err(|_| e),
+        (Err(e), Some(old)) => connect(&old, dir).await.map_err(|_| e),
         (s, _) => s,
     };
     let stream = stream.map_err(|e| match e.kind() {

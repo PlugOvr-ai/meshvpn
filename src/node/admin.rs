@@ -54,7 +54,7 @@ pub(super) fn witness_bytes(claim: &SignedDoc) -> Vec<u8> {
 
 impl Node {
     /// A node's name if we have its record, else its short id.
-    fn name_of(&self, st: &State, id: &NodeId) -> String {
+    pub(super) fn name_of(&self, st: &State, id: &NodeId) -> String {
         if *id == self.ident.id {
             return st.my_name.clone();
         }
@@ -164,12 +164,21 @@ impl Node {
     /// from its old identity).
     pub(super) fn new_holder_rank(&self, st: &State, r: &super::Record) -> (bool, u64, std::cmp::Reverse<u64>, NodeId) {
         let id = r.info.id;
-        let admitted_at = match &st.roster {
+        (
+            !self.is_online(st, &id),
+            Self::admitted_at(st, &id),
+            std::cmp::Reverse(r.info.seq),
+            id,
+        )
+    }
+
+    /// When a node was admitted to a managed network (0: from the start; without one: all 0).
+    pub(super) fn admitted_at(st: &State, id: &NodeId) -> u64 {
+        match &st.roster {
             None => 0,
-            Some((_, roster)) if roster.admins.contains(&id) || roster.members.contains(&id) => 0,
-            Some(_) => st.claims.get(&id).map_or(u64::MAX, |a| a.claim.at),
-        };
-        (!self.is_online(st, &id), admitted_at, std::cmp::Reverse(r.info.seq), id)
+            Some((_, roster)) if roster.admins.contains(id) || roster.members.contains(id) => 0,
+            Some(_) => st.claims.get(id).map_or(u64::MAX, |a| a.claim.at),
+        }
     }
 
     /// `id` is a client (a user's computer, admitted for a time), and whose.
@@ -576,6 +585,9 @@ impl Node {
             if until(&a.ticket) >= until(&ticket) {
                 return Ok(None);
             }
+        }
+        if ticket.client.as_ref().is_some_and(|c| c.until <= now_ms()) {
+            bail!("this client's time is up - ask an admin for a new invite");
         }
         // Fresh (made recently, before the ticket expired) - or vouched for by a member that
         // saw it fresh.

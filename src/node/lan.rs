@@ -106,6 +106,14 @@ fn check_device_name(name: &str) -> Result<String> {
     Ok(n)
 }
 
+fn name_key(name: &str) -> String {
+    format!("n:{name}")
+}
+
+fn ip_key(ip: Ipv4Addr) -> String {
+    format!("a:{ip}")
+}
+
 impl Node {
     fn lan_iface(&self) -> &str {
         &self.cfg.interface
@@ -225,6 +233,9 @@ impl Node {
         }
         let (devices, ip) = {
             let st = self.state.lock().unwrap();
+            if Self::client_of(&st, &self.ident.id).is_some() {
+                bail!("this machine is a client of the network: it relays nothing, so no LAN devices either");
+            }
             if name == st.my_name || st.records.values().any(|r| r.info.name == name) {
                 bail!("{name} is the name of a node - pick another");
             }
@@ -288,18 +299,13 @@ impl Node {
             if !st.lan_moving {
                 return;
             }
-            let others: HashSet<Ipv4Addr> = {
-                let mut t: HashSet<Ipv4Addr> = st.records.values().map(|r| r.info.ip()).collect();
-                t.extend(
-                    st.records
-                        .values()
-                        .flat_map(|r| r.info.lan_devices.iter().map(|d| d.ip)),
-                );
-                t.insert(self.my_ip);
-                t
+            let mut nodes: HashSet<Ipv4Addr> = st.records.values().map(|r| r.info.ip()).collect();
+            nodes.insert(self.my_ip);
+            let lost = |ip: Ipv4Addr| {
+                nodes.contains(&ip) || st.lan_holders.get(&ip_key(ip)).is_some_and(|h| *h != self.ident.id)
             };
             let mut devices = st.lan_mine.clone();
-            for d in devices.iter_mut().filter(|d| others.contains(&d.ip)) {
+            for d in devices.iter_mut().filter(|d| lost(d.ip)) {
                 if let Some(ip) = self.lan_pick(&st, &d.name) {
                     warn!("LAN device {}: its address {} is taken - now {ip}", d.name, d.ip);
                     d.ip = ip;
@@ -312,28 +318,66 @@ impl Node {
         }
     }
 
-    /// Who has which device address (`rebuild`): an address a node has, or two devices, belongs
-    /// to no device.
+    /// Who has which device name and address (`rebuild`), as `settle_names` does for nodes: the
+    /// gateway that has one keeps it while it is online, whatever another publishes. A node's
+    /// address belongs to no device; clients relay nothing, so theirs don't count.
     pub(super) fn lan_rebuild(&self, st: &mut State) {
-        let mut count: HashMap<Ipv4Addr, usize> = HashMap::new();
-        for d in st
+        let me = self.ident.id;
+        let mut claims: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let gateways = st
             .records
             .values()
-            .flat_map(|r| r.info.lan_devices.iter())
-            .chain(st.lan_mine.iter())
-        {
-            *count.entry(d.ip).or_default() += 1;
+            .filter(|r| r.info.id != me && !r.info.lan_devices.is_empty() && Self::client_of(st, &r.info.id).is_none())
+            .map(|r| (r.info.id, &r.info.lan_devices));
+        for (id, devices) in gateways.chain([(me, &st.lan_mine)]) {
+            for d in devices {
+                for key in [name_key(&d.name), ip_key(d.ip)] {
+                    let who = claims.entry(key).or_default();
+                    if !who.contains(&id) {
+                        who.push(id);
+                    }
+                }
+            }
+        }
+        let mut holders = HashMap::with_capacity(claims.len());
+        for (key, ids) in claims {
+            let wanting: Vec<NameWanted<_>> = ids
+                .iter()
+                .map(|id| {
+                    let online = *id == me || self.is_online(st, id);
+                    NameWanted {
+                        id: *id,
+                        client: false,
+                        present: online || self.offline_for(st, id).is_none_or(|d| d.is_zero()),
+                        online,
+                        rank: (!online, Self::admitted_at(st, id), *id),
+                    }
+                })
+                .collect();
+            let held = st.lan_holders.get(&key).copied();
+            let holder = name_holder(held, &wanting).or_else(|| wanting.iter().min_by_key(|w| w.rank).map(|w| w.id));
+            if let Some(h) = holder {
+                if h != me && ids.contains(&me) && held != Some(h) && key.starts_with("n:") {
+                    warn!(
+                        "LAN device {}: {} has a device of this name too, and had it first - remove ours or name it differently (meshvpn lan)",
+                        &key[2..],
+                        self.name_of(st, &h)
+                    );
+                }
+                holders.insert(key, h);
+            }
         }
         let nodes: HashSet<Ipv4Addr> = st.records.values().map(|r| r.info.ip()).chain([self.my_ip]).collect();
-        let free = |ip: &Ipv4Addr| count.get(ip) == Some(&1) && !nodes.contains(ip);
+        let has = |ip: Ipv4Addr, id: &NodeId| !nodes.contains(&ip) && holders.get(&ip_key(ip)) == Some(id);
         let mut map = HashMap::new();
-        for r in st.records.values() {
-            for d in r.info.lan_devices.iter().filter(|d| free(&d.ip)) {
+        for r in st.records.values().filter(|r| r.info.id != me) {
+            for d in r.info.lan_devices.iter().filter(|d| has(d.ip, &r.info.id)) {
                 map.insert(d.ip, (r.info.id, d.name.clone()));
             }
         }
-        st.lan_moving = st.lan_mine.iter().any(|d| !free(&d.ip));
+        st.lan_moving = st.lan_mine.iter().any(|d| !has(d.ip, &me));
         st.lan_map = map;
+        st.lan_holders = holders;
     }
 
     /// The gateway for packets to `ip`: the node a device with that address is behind.
@@ -348,14 +392,22 @@ impl Node {
 
     /// Names of devices for /etc/hosts and `resolve` (nodes' names win).
     pub(super) fn lan_names(&self, st: &State) -> Vec<(String, Ipv4Addr)> {
-        let mut v: Vec<(String, Ipv4Addr)> = st.lan_map.iter().map(|(ip, (_, n))| (n.clone(), *ip)).collect();
+        let has = |name: &str, id: &NodeId| st.lan_holders.get(&name_key(name)) == Some(id);
+        let mut v: Vec<(String, Ipv4Addr)> = st
+            .lan_map
+            .iter()
+            .filter(|(_, (gw, n))| has(n, gw))
+            .map(|(ip, (_, n))| (n.clone(), *ip))
+            .collect();
         v.extend(
             st.lan_mine
                 .iter()
+                .filter(|d| has(&d.name, &self.ident.id))
                 .filter(|d| !st.lan_moving || !st.records.values().any(|r| r.info.ip() == d.ip))
                 .map(|d| (d.name.clone(), d.ip)),
         );
         v.sort();
+        v.dedup_by(|a, b| a.0 == b.0);
         v
     }
 

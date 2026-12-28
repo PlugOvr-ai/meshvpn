@@ -43,6 +43,10 @@ for step in sys.argv[1:]:
         os.write(fd, KEYS[arg]); pump(0.3)
     elif kind == "wait":
         pump(float(arg))
+    elif kind == "reject":
+        if arg in text():
+            print(f"NOT EXPECTED {arg!r}; screen tail:\n" + text()[-3000:])
+            sys.exit(1)
     elif kind == "expect":
         end = time.time() + 20
         while arg not in text() and time.time() < end:

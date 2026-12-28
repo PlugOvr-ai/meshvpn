@@ -52,7 +52,7 @@ jobs:
           tip=$(gh api "repos/NixOS/nixpkgs/commits/$BRANCH" -q .sha)
           tip_date=$(gh api "repos/NixOS/nixpkgs/commits/$BRANCH" -q .commit.committer.date)
           version() {
-            docker run --rm nixos/nix:latest nix --extra-experimental-features 'nix-command flakes' eval --raw --impure --expr \
+            docker run --rm nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 nix --extra-experimental-features 'nix-command flakes' eval --raw --impure --expr \
               "(import (builtins.getFlake \"github:NixOS/nixpkgs/$1\") { system = \"x86_64-linux\"; }).chromium.version"
           }
           shipped=$(version "$pinned")
@@ -117,7 +117,7 @@ jobs:
       - name: Build with the newest packages
         env:
           NIXPKGS_REV: ${{ needs.compare.outputs.tip }}
-        run: docker run --rm -e NIXPKGS_REV -v "$PWD/desktop:/build:ro" -v "$PWD/full-out:/out" nixos/nix:latest sh /build/build-full.sh
+        run: docker run --rm -e NIXPKGS_REV -v "$PWD/desktop:/build:ro" -v "$PWD/full-out:/out" nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 sh /build/build-full.sh
       - name: Put the installer together
         run: |
           sudo chown -R "$USER" full-out

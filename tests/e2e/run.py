@@ -1793,7 +1793,7 @@ def test_exec_password(lab):
     p = ctl.mv("exec g1 -- true", user="agent", ok=False)
     check(p.returncode == 1 and "Permission denied" in p.stdout + p.stderr, f"without a terminal: {p.stdout}{p.stderr}")
     out = ctl.sh("(sleep 4; printf 'sekret-1\\n') | script -qec 'meshvpn exec tag:gpu -- hostname' /dev/null", user="agent")
-    check(out.count("Password (used for the other nodes too") == 1, f"asked once: {out!r}")
+    check(out.count("Password (used for ") == 1, f"asked once: {out!r}")
     check("sekret" not in out, f"the password was shown: {out!r}")
     check("── g1 (ok" in out and "── g2 (ok" in out, f"exec with a password: {out!r}")
     check(not ctl.sh("pgrep -x ssh || true").strip(), "ssh connections left behind")
@@ -3230,6 +3230,12 @@ def test_console(lab):
         "expect:NODE", "expect:box",
         "key:down", "expect:log in as agent", "key:enter", "expect:agent@box",
         "send:echo MARK-$(hostname)\\r", "expect:MARK-box",
+        # Pasted lines stay on the prompt until Enter; a program's copy reaches our terminal.
+        "send:\\x1b[200~echo P1-$((1+1))\\necho P2-$((2+2))\\x1b[201~", "expect:P2-$((2+2))", "reject:P1-2",
+        "send:\\r", "expect:P1-2", "expect:P2-4",
+        "send:printf \"\\\\033]52;%s;SEk=\\\\a\" c\\r", "expect:]52;c;SEk=",
+        # A key that is no command after Ctrl+B is typed.
+        "send:\\x02#KEPT", "expect:#KEPT", "send:\\x03",
         "send:\\x020", "expect:shells as",   # Ctrl+B 0: back to the node list
         "send:\\x021", "send:exit\\r", "expect:session ended",
         "key:enter", "send:d", "expect:ssh -L 7880:127.0.0.1:7880 -p 2222 root@10.1.2.3",

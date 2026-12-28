@@ -184,8 +184,10 @@ A network needs one node the others can reach. That can be a node at home, and i
   A relay can withhold an entry, but not forge one. Relays that want a login (NIP-42) get one with the entry's key.
 
   `meshvpn status` shows `rendezvous: Nostr, published … (at 5 of 5 Nostr relays)`, or why no relay was reached
-  (behind a proxy that wants a login in the browser: log in there). Each relay's operator sees that this address
-  stores and asks for small encrypted entries, as with any website. `sudo meshvpn nostr off` switches it off
+  (behind a proxy that wants a login in the browser: log in there). What a relay's operator sees: which internet
+  addresses belong together as one network, about how many nodes it has, and which node looks for which other one and
+  when, so also which are offline. Names, addresses in the entries and the network's id stay hidden. To keep that to
+  yourself, use a relay of your own (`nostr_relays`) or none: `sudo meshvpn nostr off` switches it off
   (`meshvpn nostr` shows the setting); it restarts meshvpn.
 * **Found again after a new address (DHT rendezvous, off by default).** The same through BitTorrent's public DHT,
   with no relays at all. A node others can reach puts its current address into the DHT. Nodes that lost it (a notebook outside the company network, the other home
@@ -283,6 +285,8 @@ sudo meshvpn lan rm nas
 * Only the devices named are reachable, not the rest of that LAN.
 * The device has an address from the mesh's own range, so it doesn't matter that many LANs use the
   same range (192.168.1.0/24 at home and in the hotel): `nas.mesh` always means this NAS.
+* A name and its mesh address stay with the node that had them first while it is around, also if another node names a
+  device the same.
 * The device sees connections coming from the node's LAN address, as from any other machine in the LAN.
 * Every node of the network reaches the device (there are no per-device permissions); a node of a
   managed network only adds devices of its own LAN, with root on that node.
@@ -596,7 +600,13 @@ For when all you have is an SSH login: a full-screen terminal desktop. Tab **0**
 GPUs, tags; details of the selected one below). **Enter** opens a shell on the selected node in a new tab (ssh, or a
 local shell for this machine), **u** as another user, **d** prints a desktop link (with the `ssh -L` hint).
 Switch with **Alt+0..9**, **Alt+←/→**, or **Ctrl+B** and then `0..9`, `n`, `p`, `w` (close), `d` - like tmux.
-**Shift+PgUp** scrolls back; text selection works as usual in your terminal.
+**Shift+PgUp** scrolls back; text selection works as usual in your terminal. What a program in the shell copies (vim,
+tmux) reaches your clipboard if your terminal allows it (OSC 52: iTerm2, Windows Terminal, kitty...; not Apple's
+Terminal). In a console inside a console the outer one gets these keys; **Ctrl+B** twice and the key is for the inner.
+
+**On a Mac, `@` or `[ ] | { }` don't come through?** Your terminal sends the Option key as "Meta" (which Alt+0..9 needs).
+Switch that off - Terminal: Settings > Profiles > Keyboard > *Use Option as Meta key*; iTerm2: Settings > Profiles >
+Keys > Option key: *Normal* - and change tabs with **Ctrl+B**.
 
 **Which account?** Each node announces its default login: set it with `sudo meshvpn ssh default-user ubuntu` on the
 node (a node joined with `--ssh-allow-all ubuntu` announces `ubuntu` by itself). The console logs in with that,

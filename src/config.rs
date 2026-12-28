@@ -623,6 +623,9 @@ pub struct SavedState {
     /// one too.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub name_holders: std::collections::BTreeMap<String, crate::keys::NodeId>,
+    /// Which gateway has each LAN device's name (`n:<name>`) and mesh address (`a:<ip>`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lan_holders: std::collections::BTreeMap<String, crate::keys::NodeId>,
     /// The candidate address this node uses (`keys::overlay_ip_at`), from the next start on.
     #[serde(default)]
     pub ip_index: u8,

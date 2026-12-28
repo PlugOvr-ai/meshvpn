@@ -599,9 +599,13 @@ fn check_details(inventory: &Option<Inventory>, perf: &[Perf], leases: &[Lease],
         bail!("invalid perf");
     }
     if leases.len() > 64
-        || leases
-            .iter()
-            .any(|l| !clean_text(&l.holder) || l.id.len() > 16 || l.gpus.len() > 64)
+        || leases.iter().any(|l| {
+            !clean_text(&l.holder)
+                || !clean_text(&l.id)
+                || l.owner.as_deref().is_some_and(|o| !clean_text(o))
+                || l.id.len() > 16
+                || l.gpus.len() > 64
+        })
     {
         bail!("invalid leases");
     }

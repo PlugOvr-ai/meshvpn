@@ -182,6 +182,20 @@ pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     }
 }
 
+/// Windows: a system folder a user made before meshvpn was installed: whatever is in it isn't
+/// ours. Kept aside, not deleted.
+#[cfg(windows)]
+pub fn set_aside_planted(dir: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if win::file_of_admins(dir) == Some(false) {
+        let aside = dir.with_file_name(format!("meshvpn.not-ours-{:x}", rand::random::<u32>()));
+        std::fs::rename(dir, &aside).with_context(|| format!("moving {} aside", dir.display()))?;
+        std::fs::create_dir(dir)?;
+        eprintln!("{} was another user's - moved to {}", dir.display(), aside.display());
+    }
+    Ok(())
+}
+
 /// Windows: `dir` and everything in it belong to the administrators, and only they and SYSTEM
 /// may open it. C:\\ProgramData is readable by all users and lets them create folders, so a
 /// folder made there (or planted before meshvpn was installed) would otherwise expose the
@@ -209,6 +223,7 @@ pub fn secure_system_dir(dir: &std::path::Path) -> anyhow::Result<()> {
         }
         Ok(())
     };
+    set_aside_planted(dir)?;
     let d = dir.to_string_lossy().into_owned();
     // The owner may always change the access list: first take that away from whoever made it.
     run(&[&d, "/setowner", ADMINS, "/T", "/C", "/Q"])?;
@@ -313,8 +328,14 @@ pub fn load1() -> f32 {
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, HANDLE, STILL_ACTIVE};
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, HANDLE, LocalFree, STILL_ACTIVE};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_TERMINATE, TerminateProcess,
@@ -408,6 +429,56 @@ mod win {
         token_elevated(unsafe { GetCurrentProcess() })
     }
 
+    /// Does the object belong to SYSTEM or the administrators? (What an elevated process makes
+    /// is the administrators'.) None: can't tell.
+    fn of_admins(ask: impl FnOnce(*mut PSID, *mut PSECURITY_DESCRIPTOR) -> u32) -> Option<bool> {
+        let (mut owner, mut sd): (PSID, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if ask(&mut owner, &mut sd) != 0 || owner.is_null() {
+            return None;
+        }
+        // SAFETY: `owner` points into `sd`, which is freed after.
+        unsafe {
+            let yes = IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0;
+            LocalFree(sd as _);
+            Some(yes)
+        }
+    }
+
+    pub fn pipe_of_admins(h: std::os::windows::io::RawHandle) -> bool {
+        let null = std::ptr::null_mut::<*mut ACL>;
+        of_admins(|owner, sd| unsafe {
+            GetSecurityInfo(
+                h as _,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                owner,
+                std::ptr::null_mut(),
+                null(),
+                null(),
+                sd,
+            )
+        }) == Some(true)
+    }
+
+    pub fn file_of_admins(path: &std::path::Path) -> Option<bool> {
+        use std::os::windows::ffi::OsStrExt;
+        let null = std::ptr::null_mut::<*mut ACL>;
+        let p: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        of_admins(|owner, sd| unsafe {
+            GetNamedSecurityInfoW(
+                p.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                owner,
+                std::ptr::null_mut(),
+                null(),
+                null(),
+                sd,
+            )
+        })
+    }
+
     /// Process `pid` runs elevated (an administrator's).
     pub fn pid_elevated(pid: u32) -> bool {
         unsafe {
@@ -448,7 +519,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::pid_elevated;
+pub use win::{pid_elevated, pipe_of_admins};
 
 /// IPv4 addresses of this machine's interfaces: (interface, address, prefix length).
 #[cfg(unix)]
@@ -586,13 +657,18 @@ pub fn login_users() -> Vec<(String, std::path::PathBuf)> {
         let Ok(cname) = std::ffi::CString::new(name.clone()) else {
             continue;
         };
-        let pw = unsafe { libc::getpwnam(cname.as_ptr()) };
-        if pw.is_null() || unsafe { (*pw).pw_uid } < 500 {
-            continue;
-        }
-        let home = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }
-            .to_string_lossy()
-            .into_owned();
+        // SAFETY: getpwnam_r with buffers of the given sizes (getpwnam's answer is shared by all
+        // threads); the results are checked.
+        let home = unsafe {
+            let mut pw: libc::passwd = std::mem::zeroed();
+            let mut buf = vec![0 as libc::c_char; 16 * 1024];
+            let mut found: *mut libc::passwd = std::ptr::null_mut();
+            let r = libc::getpwnam_r(cname.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found);
+            if r != 0 || found.is_null() || pw.pw_uid < 500 {
+                continue;
+            }
+            std::ffi::CStr::from_ptr(pw.pw_dir).to_string_lossy().into_owned()
+        };
         out.push((name, home.into()));
     }
     out

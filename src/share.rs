@@ -93,7 +93,7 @@ const BATCH_BYTES: u64 = CHUNK;
 /// A file this small goes into batches.
 const SMALL_FILE: u64 = 1 << 20;
 /// Chunk reads (or batches) a server has going at once, each up to a chunk in memory.
-static SERVE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+static SERVE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
 const MISSING: u64 = u64::MAX;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -739,15 +739,53 @@ pub async fn serve(node: Arc<Node>) {
             continue;
         };
         let node = node.clone();
+        let Some(greeting) = Greeting::new(addr.ip()) else {
+            continue; // (closed)
+        };
         tokio::spawn(async move {
-            if let Err(e) = serve_conn(&node, stream).await {
+            if let Err(e) = serve_conn(&node, stream, greeting).await {
                 debug!("share connection from {addr}: {e:#}");
             }
         });
     }
 }
 
-async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
+/// A connection that has not said who it is yet: not more than a few from one address, and
+/// not more than `GREETINGS` in all (each holds a descriptor).
+struct Greeting(std::net::IpAddr);
+
+const GREETINGS: usize = 512;
+const GREETINGS_EACH: usize = 64;
+static GREETING_NOW: std::sync::LazyLock<Mutex<HashMap<std::net::IpAddr, usize>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+impl Greeting {
+    fn new(ip: std::net::IpAddr) -> Option<Greeting> {
+        let ip = ip.to_canonical();
+        let mut now = GREETING_NOW.lock().unwrap();
+        // (loopback: every node behind the userspace stack)
+        let each = if ip.is_loopback() { GREETINGS } else { GREETINGS_EACH };
+        if now.values().sum::<usize>() >= GREETINGS || now.get(&ip).is_some_and(|n| *n >= each) {
+            return None;
+        }
+        *now.entry(ip).or_default() += 1;
+        Some(Greeting(ip))
+    }
+}
+
+impl Drop for Greeting {
+    fn drop(&mut self) {
+        let mut now = GREETING_NOW.lock().unwrap();
+        if let Some(n) = now.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                now.remove(&self.0);
+            }
+        }
+    }
+}
+
+async fn serve_conn(node: &Arc<Node>, mut s: TcpStream, greeting: Greeting) -> Result<()> {
     s.set_nodelay(true).ok();
     let mut nonce = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
@@ -816,6 +854,7 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
         }
         _ => bail!("no hello (a node older than 0.33.1?)"),
     };
+    drop(greeting);
     let vouched = tunnel || mac.is_some() || tls;
     #[cfg(target_os = "linux")]
     let who = |user: Option<String>| crate::volume::Who { node: peer, user };
@@ -830,6 +869,14 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
         if !node.share_member(&peer, version) {
             bail!("{peer} is no longer admitted to this network");
         }
+        // Held until the answer is out: a client that doesn't read holds no more memory than its
+        // own few (its limit first: one node doesn't take the places of all).
+        let _held = match &req {
+            Req::Manifest { .. } | Req::Chunk { .. } | Req::Files { .. } => {
+                Some((peer_reads(peer).acquire_owned().await, SERVE_READS.acquire().await))
+            }
+            _ => None,
+        };
         let data: Option<Vec<u8>> = match req {
             Req::Hello { .. } => bail!("a second hello"),
             Req::Sink => {
@@ -873,9 +920,9 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
                 len,
             } => {
                 // A few at once, and a few per node: slow readers don't hold up the others.
-                static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
-                let _permit = READS.acquire().await;
+                static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
                 let _mine = peer_reads(peer).acquire_owned().await;
+                let _permit = READS.acquire().await;
                 let (n, who) = (node.clone(), who(user));
                 // Answered from the file straight onto the socket (on a thread: the disk may
                 // be slow), through a descriptor of its own; nothing else writes meanwhile.
@@ -965,14 +1012,10 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             Req::VolPut { .. } | Req::VolCommit { .. } => bail!("no volumes here"),
             Req::Chunk { id, file, index } => match node.shares.get(&id) {
-                Some(s) => {
-                    // A few reads at once (each holds up to a whole chunk in memory).
-                    let _permit = SERVE_READS.acquire().await;
-                    tokio::task::spawn_blocking(move || read_chunk(&s, file, index))
-                        .await
-                        .ok()
-                        .flatten()
-                }
+                Some(s) => tokio::task::spawn_blocking(move || read_chunk(&s, file, index))
+                    .await
+                    .ok()
+                    .flatten(),
                 None => None,
             },
             // Many small files in one answer: each as its length (or `MISSING`) and its bytes.
@@ -985,7 +1028,6 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
                     if files.len() > BATCH_FILES || sizes.is_none_or(|b| b > BATCH_BYTES) {
                         bail!("batch too large");
                     }
-                    let _permit = SERVE_READS.acquire().await;
                     tokio::task::spawn_blocking(move || {
                         let mut out = Vec::with_capacity(sizes.unwrap_or(0) as usize + 8 * files.len());
                         for f in files {
@@ -1032,8 +1074,7 @@ fn read_chunk(s: &Stored, file: usize, index: usize) -> Option<Vec<u8>> {
     (blake3::hash(&buf).to_hex().as_str() == want).then_some(buf)
 }
 
-/// The chunk reads one node may have going here at once.
-#[cfg(target_os = "linux")]
+/// The reads one node may have going here at once.
 fn peer_reads(peer: crate::keys::NodeId) -> Arc<tokio::sync::Semaphore> {
     static ALL: std::sync::LazyLock<Mutex<HashMap<crate::keys::NodeId, Arc<tokio::sync::Semaphore>>>> =
         std::sync::LazyLock::new(Mutex::default);
@@ -1159,8 +1200,16 @@ async fn greet(node: &Node, stream: TcpStream, tags: bool, server: &crate::keys:
 
 async fn connect(node: &Node, h: &Holder) -> Result<Conn> {
     // Tags on a LAN path; through the mesh the tunnel vouches for both sides.
-    greet(node, dial(node, h).await?, h.lan_ip.is_some(), &h.id).await
+    let stream = tokio::time::timeout(GREETING, dial(node, h))
+        .await
+        .map_err(|_| anyhow!("no answer"))??;
+    greet(node, stream, h.lan_ip.is_some(), &h.id).await
 }
+
+/// An answer starts within this long, and never pauses for longer than `STALLED`: else the next
+/// holder is asked.
+const ANSWER_WITHIN: Duration = Duration::from_secs(90);
+const STALLED: Duration = Duration::from_secs(30);
 
 /// Answers are this large at most (the file lists of volumes: `ANSWER_MAX_LIST`).
 const ANSWER_MAX: u64 = 128 << 20;
@@ -1169,18 +1218,28 @@ const ANSWER_MAX_LIST: u64 = 640 << 20;
 
 /// The answer after `out` (`max` bytes at most), its tag checked; false: there is none.
 async fn read_answer(c: &mut Conn, out: &mut Vec<u8>, max: u64) -> Result<bool> {
-    let len = c.lines.read_u64().await?;
+    let len = tokio::time::timeout(ANSWER_WITHIN, c.lines.read_u64())
+        .await
+        .map_err(|_| anyhow!("no answer"))??;
     if len != MISSING && len > max {
         bail!("oversized answer");
     }
     let start = out.len();
     if len != MISSING {
-        // (read_to_end looks for more after the last byte: room for that, or it grows the buffer)
-        out.reserve(len as usize + 64);
-        let got = (&mut c.lines).take(len).read_to_end(out).await?;
-        if got as u64 != len {
-            out.truncate(start);
-            bail!("the answer ended early");
+        out.reserve(len as usize);
+        let mut rest = (&mut c.lines).take(len);
+        while rest.limit() > 0 {
+            match tokio::time::timeout(STALLED, rest.read_buf(out)).await {
+                Ok(Ok(n)) if n > 0 => {}
+                r => {
+                    out.truncate(start);
+                    match r {
+                        Ok(Ok(_)) => bail!("the answer ended early"),
+                        Ok(Err(e)) => return Err(e.into()),
+                        Err(_) => bail!("the answer stopped halfway"),
+                    }
+                }
+            }
         }
     }
     if let Some(m) = &mut c.mac {
@@ -2031,7 +2090,12 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((c, _)) = l.accept().await {
                 let s = s.clone();
-                tokio::spawn(async move { serve_conn(&s, c).await });
+                tokio::spawn(async move {
+                    {
+                        let hello = Greeting::new(c.peer_addr().unwrap().ip()).unwrap();
+                        serve_conn(&s, c, hello).await
+                    }
+                });
             }
         });
         let dial = || async { TcpStream::connect(addr).await.unwrap() };

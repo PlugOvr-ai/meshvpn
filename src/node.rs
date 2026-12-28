@@ -147,6 +147,9 @@ const UDP_NEIGHBORS_GAP: Duration = Duration::from_secs(60);
 /// A link coming up or going down re-announces the record at most this often (while a big
 /// mesh forms, every node gets hundreds of links within seconds).
 const LINK_ANNOUNCE_GAP: Duration = Duration::from_secs(2);
+/// GPU reservations are announced at once, this many in a row (one more every
+/// `LINK_ANNOUNCE_GAP`).
+const LEASE_BURST: u32 = 10;
 /// An offline node whose name is now used by a newer, online node (typically the same machine
 /// set up again) is forgotten automatically after this long.
 const AUTO_FORGET_AFTER: Duration = Duration::from_secs(600);
@@ -274,7 +277,7 @@ fn pair_hash(x: &NodeId, y: &NodeId) -> [u8; 32] {
 }
 
 pub(crate) fn is_overlay(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => u32::from(v4) & u32::from(OVERLAY_NETMASK) == 0x6440_0000,
         _ => false,
     }
@@ -390,6 +393,8 @@ struct State {
     last_announce: Option<Instant>,
     /// A link change is waiting for `LINK_ANNOUNCE_GAP` to pass.
     announce_pending: bool,
+    /// Until when the announcements of reservations count against `LEASE_BURST`.
+    lease_announced: Option<Instant>,
     my_endpoints: Vec<String>,
     hosts_written: String,
     known_hosts_written: String,
@@ -447,6 +452,8 @@ struct State {
     lan_mine: Vec<crate::proto::LanDevice>,
     /// Other nodes' devices: mesh address -> (the node they are behind, name).
     lan_map: HashMap<Ipv4Addr, (NodeId, String)>,
+    /// Which gateway has each device name (`n:<name>`) and address (`a:<ip>`), see `lan_rebuild`.
+    lan_holders: HashMap<String, NodeId>,
     /// One of our devices' addresses is wanted elsewhere: it moves (`lan_device_check`).
     lan_moving: bool,
     /// Mesh addresses claimed by more than one node (see rebuild).
@@ -463,6 +470,8 @@ struct State {
     /// Finished tests (id -> result, when), to answer a repeated end marker the same way.
     bench_ip_done: HashMap<u64, (f32, Instant)>,
     why_seen: HashSet<u64>,
+    /// Tests this node runs itself: only their answers count.
+    why_mine: HashSet<u64>,
     why_counts: HashMap<NodeId, why::WhyCount>,
     why_replies: HashMap<u64, WhySide>,
     why_running: u32,
@@ -912,6 +921,7 @@ pub async fn run_with(dir: PathBuf, mut cfg: Config, embedded: Option<Embedded>)
         st.leases = saved.leases.clone();
         st.join_slots = saved.join_slots.clone();
         st.name_holders = saved.name_holders.clone().into_iter().collect();
+        st.lan_holders = saved.lan_holders.clone().into_iter().collect();
         st.my_claim = node.own_claim();
         st.invited = node.cfg.ticket.is_some() || node.cfg.claim.is_some();
         if let Some(r) = saved.roster.clone() {
@@ -1332,6 +1342,26 @@ impl Node {
                 && self.udp_neighbor_list(st) == st.my_udp_neighbors
                 && self.endpoints(st) == st.my_endpoints)
         {
+            return;
+        }
+        self.announce_soon(st);
+    }
+
+    /// Our GPU reservations changed: others see it at once - unless a local user changes them
+    /// again and again, that costs the network one record every `LINK_ANNOUNCE_GAP`.
+    fn leases_changed(self: &Arc<Self>, st: &mut State) {
+        let now = Instant::now();
+        let until = st.lease_announced.map_or(now, |t| t.max(now)) + LINK_ANNOUNCE_GAP;
+        if until - now > LINK_ANNOUNCE_GAP * LEASE_BURST {
+            return self.announce_soon(st);
+        }
+        st.lease_announced = Some(until);
+        self.announce(st);
+    }
+
+    /// Announces now, or after `LINK_ANNOUNCE_GAP` since the last time.
+    fn announce_soon(self: &Arc<Self>, st: &mut State) {
+        if st.announce_pending {
             return;
         }
         let since = st.last_announce.map_or(LINK_ANNOUNCE_GAP, |t| t.elapsed());
@@ -2339,7 +2369,7 @@ impl Node {
     ) -> std::result::Result<String, String> {
         let access = self.ext_ssh_access();
         let st = self.state.lock().unwrap();
-        let Some(rec) = st.records.values().find(|r| r.info.ip() == ip) else {
+        let Some(rec) = st.ip_map.get(&ip).and_then(|id| st.records.get(id)) else {
             return Err(format!("{ip} is not a known mesh node"));
         };
         let node = &rec.info.name;
@@ -2418,7 +2448,7 @@ impl Node {
             return None;
         }
         let st = self.state.lock().unwrap();
-        let rec = st.records.values().find(|r| r.info.ip() == ip)?;
+        let rec = st.ip_map.get(&ip).and_then(|id| st.records.get(id))?;
         (!st.banned.contains_key(&rec.info.id)).then(|| rec.info.name.clone())
     }
 
@@ -3000,15 +3030,19 @@ impl Node {
         if w == st.my_name || (w.len() >= 4 && self.ident.id.hex().starts_with(&w)) {
             bail!("{w} is this node");
         }
-        let targets: Vec<(NodeId, String)> = st
-            .records
-            .values()
-            .filter(|r| r.info.name == w || (w.len() >= 4 && r.info.id.hex().starts_with(&w)))
-            .map(|r| (r.info.id, r.info.name.clone()))
-            .collect();
-        if targets.is_empty() {
-            bail!("no node named {w:?} (see meshvpn status)");
-        }
+        let targets: Vec<(NodeId, String)> = {
+            let found: Vec<&Record> = st
+                .records
+                .values()
+                .filter(|r| r.info.name == w || (w.len() >= 4 && r.info.id.hex().starts_with(&w)))
+                .collect();
+            if found.is_empty() {
+                bail!("no node named {w:?} (see meshvpn status)");
+            }
+            // Several of that name: banning the wrong one would be hard to notice.
+            Self::one_node(&found, &w)?;
+            found.iter().map(|r| (r.info.id, r.info.name.clone())).collect()
+        };
         for (id, name) in &targets {
             self.ban_local(&mut st, *id, name);
         }
@@ -4157,6 +4191,11 @@ impl Node {
         }
     }
 
+    /// An address inside the mesh, IPv4 or IPv6: no link or path may lead there.
+    fn in_mesh(&self, ip: IpAddr) -> bool {
+        is_overlay(ip) || matches!(ip, IpAddr::V6(v6) if v6.octets()[..8] == crate::keys::overlay_prefix6(&self.net))
+    }
+
     async fn connect(&self, addr: &str) -> Result<TcpStream> {
         let fut = async {
             match &self.socks {
@@ -4167,7 +4206,7 @@ impl Node {
                     // A name may stand for many addresses: a few are enough.
                     let targets: Vec<SocketAddr> = tokio::net::lookup_host(addr)
                         .await?
-                        .filter(|a| !is_overlay(a.ip()))
+                        .filter(|a| !self.in_mesh(a.ip()))
                         .take(4)
                         .collect();
                     if targets.is_empty() {
@@ -4268,19 +4307,20 @@ impl Node {
                             .into(),
                     )),
                     Some(c) => match self.accept_claim(&mut st, c) {
-                        Ok(Some(m)) => {
-                            self.broadcast(&st, &frame(T_CLAIM, &serde_json::to_vec(&m).unwrap()), None);
-                            None
-                        }
-                        // Taken before - unless it has lost to another node's since.
-                        Ok(None) if Self::admitted(&st, &peer) => None,
-                        Ok(None) => Some((
+                        // Taken now or before - unless it has lost to another node's since, or is
+                        // another node's altogether.
+                        Ok(m) => {
+                            if let Some(m) = m {
+                                self.broadcast(&st, &frame(T_CLAIM, &serde_json::to_vec(&m).unwrap()), None);
+                            }
+                            (!Self::admitted(&st, &peer)).then(|| (
                             format!(
                                 "{} ({peer}) is not admitted: its admission no longer counts",
                                 info.name
                             ),
                             "this admission no longer counts (another node used the invite first, or a client's time is up) - ask an admin for a new invite".into(),
-                        )),
+                        ))
+                        }
                         Err(e) => Some((
                             format!("{} ({peer}) is not admitted: {e:#}", info.name),
                             format!("{e:#}"),
@@ -4352,7 +4392,7 @@ impl Node {
             }
             if let Ok(obs) = hello.observed.parse::<SocketAddr>() {
                 let ip = obs.ip();
-                if !ip.is_loopback() && !ip.is_unspecified() && !is_overlay(ip) && !st.observed_ips.contains(&ip) {
+                if !ip.is_loopback() && !ip.is_unspecified() && !self.in_mesh(ip) && !st.observed_ips.contains(&ip) {
                     st.observed_ips.insert(0, ip);
                     st.observed_ips.truncate(3);
                 }
@@ -4685,7 +4725,11 @@ impl Node {
             .bootstrap
             .iter()
             .chain(&st.extra_bootstrap)
-            .chain(st.newcomer_hints.keys().filter(|a| dialable(a)))
+            .chain(
+                st.newcomer_hints
+                    .keys()
+                    .filter(|a| dialable(a) && st.addr_backoff.get(*a).is_none_or(|b| b.next <= now)),
+            )
             .cloned()
             .collect();
         // Nodes found through the rendezvous that this one has no record of yet (the admins or
@@ -4791,8 +4835,11 @@ impl Node {
                         st.bootstrap_ids.insert(b.clone(), self.ident.id);
                     }
                     debug!("dial {addr}: {e:#}");
-                    if bootstrap.is_none() {
-                        Self::addr_failed(&mut self.state.lock().unwrap(), addr, &e);
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if bootstrap.is_none() || st.newcomer_hints.contains_key(addr) {
+                            Self::addr_failed(&mut st, addr, &e);
+                        }
                     }
                     last_err = Some(e);
                 }
@@ -4972,6 +5019,7 @@ impl Node {
             docs: st.docs.values().map(|(_, s)| s.clone()).collect(),
             join_slots: st.join_slots.clone(),
             name_holders: st.name_holders.clone().into_iter().collect(),
+            lan_holders: st.lan_holders.clone().into_iter().collect(),
             ip_index: st.next_ip_index,
             burned_ips: st.burned_ips.iter().copied().collect(),
         };
@@ -5182,7 +5230,11 @@ impl Node {
     }
 
     fn update_hosts(&self) {
-        self.settle_names(&mut self.state.lock().unwrap());
+        {
+            let mut st = self.state.lock().unwrap();
+            self.settle_names(&mut st);
+            self.lan_rebuild(&mut st);
+        }
         self.update_known_hosts();
         if !self.cfg.manage_hosts {
             return;
@@ -7263,6 +7315,116 @@ mod tests {
         ));
         assert!(hub.accept_claim(&mut st, m).unwrap().is_some());
         assert!(!Node::admitted(&st, &b.ident.id) && Node::admitted(&st, &c.ident.id));
+    }
+
+    #[tokio::test]
+    async fn a_client_whose_time_is_up_does_not_get_in() {
+        let nodes = test_net(&["hub", "b"]);
+        let (hub, b) = (&nodes[0], &nodes[1]);
+        let mut st = hub.state.lock().unwrap();
+        hub.publish_roster(&mut st, vec![hub.ident.id], vec![hub.ident.id])
+            .unwrap();
+        drop(st);
+        for (until, ok) in [(now_ms() - 1000, false), (now_ms() + 3_600_000, true)] {
+            let grant = crate::proto::ClientGrant {
+                until,
+                user: "guest".into(),
+            };
+            let (ticket, _) = hub.issue_ticket(1, 3_600_000, Some(grant), None).unwrap();
+            let m = ClaimMsg {
+                claim: SignedDoc::sign(&b.make_claim_at(ticket.unwrap(), None, now_ms()), &b.ident),
+                witness: None,
+            };
+            let mut st = hub.state.lock().unwrap();
+            assert_eq!(hub.accept_claim(&mut st, m).is_ok(), ok);
+            assert_eq!(Node::admitted(&st, &b.ident.id), ok);
+        }
+    }
+
+    #[test]
+    fn a_lan_device_stays_with_the_gateway_that_had_it() {
+        let nodes = test_net(&["hub", "a", "b"]);
+        let (hub, a, b) = (&nodes[0], &nodes[1], &nodes[2]);
+        let dev = |name: &str, ip: &str| LanDevice {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            lan: "192.168.1.20".parse().unwrap(),
+        };
+        let publish = |n: &Node, devices: Vec<LanDevice>| {
+            let mut st = hub.state.lock().unwrap();
+            st.records.get_mut(&n.ident.id).unwrap().info.lan_devices = devices;
+            hub.lan_rebuild(&mut st);
+            (st.lan_map.clone(), hub.lan_names(&st))
+        };
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        for (first, second) in [(a, b), (b, a)] {
+            publish(first, vec![dev("nas", "100.70.0.1")]);
+            // The other one names it too, at another address, and a second device at its address.
+            let (map, names) = publish(second, vec![dev("nas", "100.70.0.2"), dev("cam", "100.70.0.1")]);
+            assert_eq!(map[&ip("100.70.0.1")], (first.ident.id, "nas".into()));
+            assert_eq!(names, vec![("nas".to_string(), ip("100.70.0.1"))]);
+            // Given up: the other's.
+            let (map, names) = publish(first, vec![]);
+            assert_eq!(map[&ip("100.70.0.1")].0, second.ident.id);
+            assert!(names.contains(&("nas".to_string(), ip("100.70.0.2"))));
+            publish(second, vec![]);
+        }
+        // A node's address is no device's.
+        let (map, names) = publish(
+            a,
+            vec![LanDevice {
+                ip: b.my_ip,
+                ..dev("fake", "100.70.0.1")
+            }],
+        );
+        assert!(map.is_empty() && names.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reservations_are_announced_at_once_but_not_without_end() {
+        let node = &test_net(&["a"])[0];
+        let mut st = node.state.lock().unwrap();
+        for i in 0..50 {
+            let seq = st.my_seq;
+            node.leases_changed(&mut st);
+            assert_eq!(st.my_seq > seq, i < LEASE_BURST, "{i}");
+        }
+        assert!(st.announce_pending, "the last ones follow");
+    }
+
+    #[test]
+    fn mesh_addresses_in_every_form() {
+        for (ip, yes) in [
+            ("100.70.0.1", true),
+            ("::ffff:100.70.0.1", true),
+            ("::ffff:192.168.1.1", false),
+            ("2001:db8::1", false),
+        ] {
+            assert_eq!(is_overlay(ip.parse().unwrap()), yes, "{ip}");
+        }
+        let node = &test_net(&["a"])[0];
+        let mut o = [1u8; 16];
+        o[..8].copy_from_slice(&crate::keys::overlay_prefix6(&node.net));
+        assert!(node.in_mesh(IpAddr::from(o)));
+        o[0] ^= 1;
+        assert!(!node.in_mesh(IpAddr::from(o)));
+    }
+
+    #[test]
+    fn documents_are_limited_in_all() {
+        let hub = &test_net(&["hub"])[0];
+        let mut st = hub.state.lock().unwrap();
+        hub.publish_roster(&mut st, vec![hub.ident.id], vec![hub.ident.id])
+            .unwrap();
+        drop(st);
+        let mut n = 0;
+        while hub.ext_publish(&format!("k{n}"), "x".repeat(400_000)).is_ok() {
+            n += 1;
+            assert!(n < 100);
+        }
+        assert!(n > 8, "{n}");
+        // Known ones are still replaced.
+        hub.ext_publish("k0", "new".into()).unwrap();
     }
 
     #[cfg(unix)]

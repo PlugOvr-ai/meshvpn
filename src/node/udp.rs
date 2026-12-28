@@ -766,7 +766,7 @@ impl Node {
         }
         // Remember how the world sees us (our public address behind NAT).
         let local = lans.iter().any(|(_, ip, _)| IpAddr::V4(*ip) == seen.ip());
-        if !local && !is_overlay(seen.ip()) && !st.udp_reflexive.contains(&seen) {
+        if !local && !self.in_mesh(seen.ip()) && !st.udp_reflexive.contains(&seen) {
             st.udp_reflexive.insert(0, seen);
             st.udp_reflexive.truncate(2);
         }
@@ -1081,7 +1081,7 @@ impl Node {
         };
         let (txid, server, _) = st.stun_pending.remove(i);
         let Some(mapped) = stun_parse(d, &txid) else { return };
-        if is_overlay(mapped.ip()) || !address_dialable(mapped.ip()) {
+        if self.in_mesh(mapped.ip()) || !address_dialable(mapped.ip()) {
             return;
         }
         st.stun_mapped.retain(|(s, _, _)| *s != server);

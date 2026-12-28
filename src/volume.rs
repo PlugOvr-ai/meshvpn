@@ -45,6 +45,8 @@ const MAX_FILES: usize = 20_000_000;
 const MAX_NODES: usize = 256;
 /// Chunks no file refers to are deleted after this long (an upload may not have committed yet).
 const GC_AFTER: Duration = Duration::from_secs(3600);
+/// ... and after this long whatever else is being copied in.
+const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Files a commit may add at most (an upload sends more in several).
 const COMMIT_FILES: usize = 5000;
 
@@ -178,11 +180,23 @@ impl Entry {
     }
 }
 
+/// Names in a path at most, and bytes in one (as Linux file systems have it).
+const MAX_DEPTH: usize = 64;
+const MAX_NAME: usize = 255;
+
 fn valid_path(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 4096
         && !p.contains('\0')
-        && !p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+        && p.split('/').count() <= MAX_DEPTH
+        && !p
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == ".." || c.len() > MAX_NAME)
+}
+
+/// Is `path` one of `paths`, or in a directory that is?
+fn covered(paths: &HashSet<&str>, path: &str) -> bool {
+    !paths.is_empty() && (paths.contains(path) || path.match_indices('/').any(|(i, _)| paths.contains(&path[..i])))
 }
 
 impl Manifest {
@@ -219,7 +233,7 @@ impl Manifest {
 
     /// Applies a commit (files copied in, paths removed); the version goes up by one.
     fn apply(&mut self, c: &Commit) -> Result<()> {
-        if c.add.len() > COMMIT_FILES {
+        if c.add.len() > COMMIT_FILES || c.remove.len() > COMMIT_FILES {
             bail!("too many files in one commit");
         }
         if c.add.is_empty() && c.remove.is_empty() {
@@ -238,13 +252,14 @@ impl Manifest {
             }
         }
         // Built aside: a commit that doesn't fit leaves the list as it was.
-        let mut files: Vec<Entry> = self.files.clone();
-        for p in &c.remove {
-            let dir = format!("{p}/");
-            files.retain(|f| f.path != *p && !f.path.starts_with(&dir));
-        }
+        let removed: HashSet<&str> = c.remove.iter().map(String::as_str).collect();
         let added: HashSet<&str> = c.add.iter().map(|e| e.path.as_str()).collect();
-        files.retain(|f| !added.contains(f.path.as_str()));
+        let mut files: Vec<Entry> = self
+            .files
+            .iter()
+            .filter(|f| !covered(&removed, &f.path) && !added.contains(f.path.as_str()))
+            .cloned()
+            .collect();
         files.extend(c.add.iter().cloned());
         files.sort_by(|a, b| a.path.cmp(&b.path));
         if c.add.is_empty() && files.len() == self.files.len() {
@@ -325,7 +340,18 @@ pub fn scan(root: &Path, volume: &str) -> Result<(Manifest, u64)> {
             } else {
                 format!("{rel}/{n}")
             };
-            let m = std::fs::symlink_metadata(e.path())?;
+            // (deeper than a volume takes, or too long to open)
+            if !valid_path(&p) {
+                *skipped += 1;
+                continue;
+            }
+            let m = match std::fs::symlink_metadata(e.path()) {
+                Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                    *skipped += 1;
+                    continue;
+                }
+                m => m?,
+            };
             if m.is_dir() {
                 walk(root, &p, out, skipped, salt)?;
             } else if m.is_file() {
@@ -703,7 +729,8 @@ impl Store {
                 .ok()
                 .and_then(|t| SystemTime::now().duration_since(t).ok());
             if age.is_some_and(|a| a >= GC_AFTER)
-                && (quiet || removed.contains(&id))
+                // (never committed: after a while also while others go on copying in)
+                && (quiet || removed.contains(&id) || age.is_some_and(|a| a >= STALE_AFTER))
                 && std::fs::remove_dir_all(&dir).is_ok()
             {
                 self.have.write().unwrap().retain(|(i, _)| *i != id);
@@ -915,6 +942,7 @@ struct Vol {
     /// Commits taken (`COMMIT_*`): tokens left, when.
     commits: Mutex<Option<(f32, Instant)>>,
     ahead: Ahead,
+    bad: Arc<Bad>,
     /// Files that left the list since the start (their chunks go after `GC_AFTER`).
     removed: Mutex<HashSet<u128>>,
 }
@@ -950,7 +978,81 @@ const AHEAD_SLOTS: usize = 64;
 /// A piece fetched ahead that nobody read this long goes.
 const AHEAD_KEEP: Duration = Duration::from_secs(20);
 
+/// Chunks a node sent with other bytes than their hash says: not asked of it for a while.
+#[derive(Default)]
+struct Bad(Mutex<HashMap<(NodeId, u128, u64), Instant>>);
+
+const BAD_FOR: Duration = Duration::from_secs(600);
+
+impl Bad {
+    fn note(&self, node: &Node, keeper: NodeId, e: &Entry, c: u64) {
+        let mut bad = self.0.lock().unwrap();
+        if bad.len() >= 4096 {
+            bad.retain(|_, at| at.elapsed() < BAD_FOR);
+            if bad.len() >= 4096 {
+                bad.clear();
+            }
+        }
+        if bad.insert((keeper, e.id128(), c), Instant::now()).is_none() {
+            let name = node.node_names(&[keeper]).join("");
+            warn!(
+                "volume: {:?}: chunk {c} on {name} is not what its hash says: not used",
+                e.path
+            );
+        }
+    }
+
+    fn has(&self, keeper: NodeId, id: u128, c: u64) -> bool {
+        let bad = self.0.lock().unwrap();
+        bad.get(&(keeper, id, c)).is_some_and(|at| at.elapsed() < BAD_FOR)
+    }
+}
+
 impl Ahead {
+    /// None of the `n` pieces from `p` is there or on its way?
+    fn none(&self, id: u128, p: u64, n: u64) -> bool {
+        let slots = self.slots.lock().unwrap();
+        !(p..p + n).any(|p| slots.contains_key(&(id, p)))
+    }
+
+    /// Slots for the `n` pieces from `p`; None: one is there already, or there is no room.
+    fn take_slots(&self, id: u128, p: u64, n: u64) -> Option<Vec<Arc<Slot>>> {
+        let mut slots = self.slots.lock().unwrap();
+        if (p..p + n).any(|p| slots.contains_key(&(id, p))) {
+            return None;
+        }
+        // Full: what nobody read for a while goes (a reader that stopped, bytes the page
+        // cache had); still full: none fetched ahead (the readers read as before).
+        if slots.len() + n as usize > AHEAD_SLOTS {
+            slots.retain(|_, s| s.at.elapsed() < AHEAD_KEEP);
+            if slots.len() + n as usize > AHEAD_SLOTS {
+                return None;
+            }
+        }
+        let new = |p| {
+            let s = Arc::new(Slot {
+                data: Mutex::new(None),
+                ready: std::sync::Condvar::new(),
+                used: AtomicU64::new(0),
+                at: Instant::now(),
+            });
+            slots.insert((id, p), s.clone());
+            s
+        };
+        Some((p..p + n).map(new).collect())
+    }
+
+    /// A buffer for a piece: one that was read, if there is one.
+    fn buffer(&self) -> Vec<u8> {
+        let mut free = self.free.lock().unwrap();
+        let done = free.iter().position(|b| Arc::strong_count(b) == 1);
+        let mut buf = done
+            .and_then(|i| Arc::try_unwrap(free.swap_remove(i)).ok())
+            .unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
     /// Is a read of file `id` from `pos` in order? And notes where it ends.
     fn in_order(&self, id: u128, pos: u64, end: u64) -> bool {
         let mut ends = self.ends.lock().unwrap();
@@ -1008,6 +1110,7 @@ impl Vol {
             nudged: AtomicBool::new(false),
             commits: Mutex::new(None),
             ahead: Ahead::default(),
+            bad: Arc::default(),
             removed: Mutex::new(HashSet::new()),
         })
     }
@@ -1070,11 +1173,20 @@ impl Vol {
     ) -> Result<(), i32> {
         let id = e.id128();
         let within = pos - c * chunk;
-        if let Some(Ok(())) = self
+        // A whole chunk is checked against its hash (of files copied in: the storage's have none).
+        let want = (within == 0 && len as u64 == e.size.saturating_sub(c * chunk).min(chunk))
+            .then(|| e.hashes.get(c as usize))
+            .flatten();
+        let good = |bytes: &[u8]| want.is_none_or(|h| blake3::hash(bytes).to_hex().as_str() == h);
+        let start = out.len();
+        let here = self
             .store
             .as_ref()
-            .and_then(|s| s.read_into(id, c as u32, within, len, out))
-        {
+            .and_then(|s| s.read_into(id, c as u32, within, len, out));
+        if matches!(here, Some(Ok(()))) && !good(&out[start..]) {
+            self.bad_chunk(self.me, e, c);
+            out.truncate(start);
+        } else if let Some(Ok(())) = here {
             self.stats.local_bytes.fetch_add(len as u64, Relaxed);
             return Ok(());
         }
@@ -1083,11 +1195,10 @@ impl Vol {
             return Ok(());
         }
         for keeper in keepers(&self.def.nodes, id, c, self.copies(e)) {
-            if keeper == self.me {
+            if keeper == self.me || self.is_bad(keeper, id, c) {
                 continue;
             }
             let key = self.def.key();
-            let start = out.len();
             let fetch = self
                 .pool
                 .volume_read_into(&self.node, keeper, &key, user, &e.id, c as u32, within, len, out);
@@ -1098,6 +1209,11 @@ impl Vol {
             if let Ok(Ok(true)) = got
                 && out.len() == start + len as usize
             {
+                if !good(&out[start..]) {
+                    self.bad_chunk(keeper, e, c);
+                    out.truncate(start);
+                    continue;
+                }
                 self.stats.remote_bytes.fetch_add(len as u64, Relaxed);
                 return Ok(());
             }
@@ -1105,7 +1221,7 @@ impl Vol {
         }
         if !e.src {
             self.stats.errors.fetch_add(1, Relaxed);
-            return Err(libc::EIO); // every node that keeps it is offline
+            return Err(libc::EIO); // every node that keeps it is offline (or has other bytes)
         }
         // Not copied yet, or its node is offline: from the network storage.
         let src = self.source_file(e)?;
@@ -1140,10 +1256,24 @@ impl Vol {
             let pieces = e.size.div_ceil(PIECE);
             // (the piece read now only from its start: of one read in part, the rest as before)
             let from = if pos % PIECE == 0 { first } else { first + 1 };
-            for p in from..(first + AHEAD_PIECES).min(pieces) {
+            let to = (first + AHEAD_PIECES).min(pieces);
+            let mut p = from;
+            while p < to {
                 let pc = p * PIECE / chunk;
-                if !self.store.as_ref().is_some_and(|s| s.has(id, pc as u32)) {
-                    self.fetch_ahead(e, chunk, p);
+                // From a chunk's start: all of it, to check it against its hash.
+                let n = if (p * PIECE).is_multiple_of(chunk) && !e.hashes.is_empty() {
+                    (chunk / PIECE).min(pieces - p)
+                } else {
+                    1
+                };
+                if self.store.as_ref().is_some_and(|s| s.has(id, pc as u32)) {
+                    p += 1;
+                } else if n > 1 && self.ahead.none(id, p, n) {
+                    self.fetch_ahead(e, chunk, p, n);
+                    p += n;
+                } else {
+                    self.fetch_ahead(e, chunk, p, 1);
+                    p += 1;
                 }
             }
         }
@@ -1178,63 +1308,84 @@ impl Vol {
         true
     }
 
-    /// Piece `p` of `e` (`PIECE` bytes from `p * PIECE`) fetched in the background.
-    fn fetch_ahead(&self, e: &Entry, chunk: u64, p: u64) {
+    /// The `n` pieces of `e` from `p` (`PIECE` bytes each, all of one chunk) fetched in the
+    /// background. All of a chunk that has a hash: checked against it.
+    fn fetch_ahead(&self, e: &Entry, chunk: u64, p: u64, n: u64) {
         let id = e.id128();
-        let key = (id, p);
-        let slot = {
-            let mut slots = self.ahead.slots.lock().unwrap();
-            if slots.contains_key(&key) {
-                return;
-            }
-            // Full: what nobody read for a while goes (a reader that stopped, bytes the page
-            // cache had); still full: none fetched ahead (the readers read as before).
-            if slots.len() >= AHEAD_SLOTS {
-                slots.retain(|_, s| s.at.elapsed() < AHEAD_KEEP);
-                if slots.len() >= AHEAD_SLOTS {
-                    return;
-                }
-            }
-            let s = Arc::new(Slot {
-                data: Mutex::new(None),
-                ready: std::sync::Condvar::new(),
-                used: AtomicU64::new(0),
-                at: Instant::now(),
-            });
-            slots.insert(key, s.clone());
-            s
+        let Some(slots) = self.ahead.take_slots(id, p, n) else {
+            return;
         };
-        let off = p * PIECE;
-        let (c, within) = (off / chunk, off % chunk);
-        let len = e.size.saturating_sub(off).min(PIECE) as usize;
-        let mut buf = {
-            let mut free = self.ahead.free.lock().unwrap();
-            let done = free.iter().position(|b| Arc::strong_count(b) == 1);
-            done.and_then(|i| Arc::try_unwrap(free.swap_remove(i)).ok())
-                .unwrap_or_default()
-        };
-        buf.clear();
+        let c = p * PIECE / chunk;
+        let whole = (p * PIECE).is_multiple_of(chunk) && ((p + n) * PIECE).min(e.size) == ((c + 1) * chunk).min(e.size);
+        let want = whole.then(|| e.hashes.get(c as usize).cloned()).flatten();
+        // (where each piece is in the chunk, its length, a buffer for it)
+        let mut parts: Vec<(u64, usize, Vec<u8>)> = (p..p + n)
+            .map(|p| {
+                let off = p * PIECE;
+                let len = e.size.saturating_sub(off).min(PIECE) as usize;
+                (off % chunk, len, self.ahead.buffer())
+            })
+            .collect();
         let keepers: Vec<NodeId> = keepers(&self.def.nodes, id, c, self.copies(e))
             .into_iter()
-            .filter(|k| *k != self.me)
+            .filter(|k| *k != self.me && !self.is_bad(*k, id, c))
             .collect();
-        let (pool, node, vol, file) = (self.pool.clone(), self.node.clone(), self.def.key(), e.id.clone());
+        let (pool, node, vol) = (self.pool.clone(), self.node.clone(), self.def.key());
+        let (bad, e) = (self.bad.clone(), e.clone());
         self.rt.spawn(async move {
             let mut got = None;
             for k in keepers {
-                let fetch = pool.volume_read_into(&node, k, &vol, None, &file, c as u32, within, len as u32, &mut buf);
-                if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_secs(10), fetch).await
-                    && buf.len() == len
-                {
-                    got = Some(Arc::new(buf));
+                let fetches = parts.iter_mut().map(|(within, len, buf)| {
+                    let (pool, node, vol, file) = (&pool, &node, &vol, &e.id);
+                    async move {
+                        buf.clear();
+                        let fetch =
+                            pool.volume_read_into(node, k, vol, None, file, c as u32, *within, *len as u32, buf);
+                        matches!(tokio::time::timeout(Duration::from_secs(10), fetch).await, Ok(Ok(true)))
+                            && buf.len() == *len
+                    }
+                });
+                if !futures_util::future::join_all(fetches).await.into_iter().all(|ok| ok) {
+                    continue;
+                }
+                let Some(want) = &want else {
+                    got = Some(parts);
+                    break;
+                };
+                let want = want.clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    let mut h = blake3::Hasher::new();
+                    parts.iter().for_each(|(_, _, b)| {
+                        h.update(b);
+                    });
+                    (h.finalize().to_hex().as_str() == want, parts)
+                });
+                let Ok((good, back)) = checked.await else { break };
+                if good {
+                    got = Some(back);
                     break;
                 }
-                buf.clear();
+                parts = back;
+                bad.note(&node, k, &e, c);
             }
-            *slot.data.lock().unwrap() = Some(got);
-            slot.ready.notify_all();
+            let mut got = got.map(Vec::into_iter);
+            for slot in slots {
+                let data = got.as_mut().and_then(Iterator::next).map(|(_, _, b)| Arc::new(b));
+                *slot.data.lock().unwrap() = Some(data);
+                slot.ready.notify_all();
+            }
         });
     }
+
+    fn bad_chunk(&self, keeper: NodeId, e: &Entry, c: u64) {
+        self.stats.errors.fetch_add(1, Relaxed);
+        self.bad.note(&self.node, keeper, e, c);
+    }
+
+    fn is_bad(&self, keeper: NodeId, id: u128, c: u64) -> bool {
+        self.bad.has(keeper, id, c)
+    }
+
     /// `size` bytes of `e` from `off` (fewer at its end) into `out`, which is cleared first (a
     /// buffer used again and again: no new memory for every read).
     fn read_entry(&self, e: &Entry, off: u64, size: u32, user: Option<&str>, out: &mut fuse::Data) -> Result<(), i32> {
@@ -1704,36 +1855,6 @@ impl Volumes {
         self.commit_check(key, who)?;
         let v = self.vol(key).ok_or_else(|| anyhow!("no volume {key} here"))?;
         let (name, creds) = account(&v.node, who)?;
-        let mut m = (*v.manifest()).clone();
-        let added: HashSet<&str> = c.add.iter().map(|e| e.path.as_str()).collect();
-        for f in &m.files {
-            let removed = c
-                .remove
-                .iter()
-                .any(|p| f.path == *p || f.path.starts_with(&format!("{p}/")));
-            if (removed || added.contains(f.path.as_str())) && !may_change(f, &creds) {
-                bail!("{}:{} is not yours ({name}) to replace or remove", v.def.name, f.path);
-            }
-        }
-        for e in &mut c.add {
-            e.owner = Some(name.clone());
-            e.mode &= 0o777;
-        }
-        m.apply(&c)?;
-        let version = m.version;
-        let saved = m.clone();
-        let this = self.manifest_path(key);
-        tokio::task::spawn_blocking({
-            let dir = self.dir.clone();
-            move || -> Result<()> {
-                crate::config::create_dir(&dir)?;
-                let tmp = this.with_extension("tmp");
-                std::fs::write(&tmp, serde_json::to_vec(&saved)?)?;
-                std::fs::rename(tmp, this)?;
-                Ok(())
-            }
-        })
-        .await??;
         let a = self
             .active
             .lock()
@@ -1741,9 +1862,40 @@ impl Volumes {
             .values()
             .find(|a| a.vol.def.key() == key)
             .cloned();
-        if let Some(a) = a {
-            a.vol.set_manifest(m, a.mount.lock().unwrap().as_ref())?;
-        }
+        // On a thread: the whole list is gone through, built anew and written.
+        let version = tokio::task::spawn_blocking({
+            let (v, dir, this) = (v.clone(), self.dir.clone(), self.manifest_path(key));
+            move || -> Result<u64> {
+                if c.remove.len() > COMMIT_FILES {
+                    bail!("too many files in one commit");
+                }
+                let mut m = (*v.manifest()).clone();
+                {
+                    let added: HashSet<&str> = c.add.iter().map(|e| e.path.as_str()).collect();
+                    let removed: HashSet<&str> = c.remove.iter().map(String::as_str).collect();
+                    for f in &m.files {
+                        if (added.contains(f.path.as_str()) || covered(&removed, &f.path)) && !may_change(f, &creds) {
+                            bail!("{}:{} is not yours ({name}) to replace or remove", v.def.name, f.path);
+                        }
+                    }
+                }
+                for e in &mut c.add {
+                    e.owner = Some(name.clone());
+                    e.mode &= 0o777;
+                }
+                m.apply(&c)?;
+                let version = m.version;
+                crate::config::create_dir(&dir)?;
+                let tmp = this.with_extension("tmp");
+                std::fs::write(&tmp, serde_json::to_vec(&m)?)?;
+                std::fs::rename(tmp, this)?;
+                if let Some(a) = a {
+                    a.vol.set_manifest(m, a.mount.lock().unwrap().as_ref())?;
+                }
+                Ok(version)
+            }
+        })
+        .await??;
         // The others fetch it now (not at their next round).
         for &n in v.def.nodes.iter().filter(|n| **n != v.me) {
             let (node, pool, key) = (v.node.clone(), v.pool.clone(), v.def.key());
@@ -2349,19 +2501,25 @@ impl Volumes {
                 let mut created = vec![];
                 let mut bytes = 0;
                 let mut data = fuse::Data::default();
+                let chunk = v2.manifest().chunk;
                 for (e, rel) in &picked {
                     let target = crate::share::inside(&dest, rel, &mut created)?;
                     let mut o = std::fs::OpenOptions::new();
                     // Its own mode (the umask applies): a private file stays private here.
                     o.write(true)
                         .create(true)
-                        .truncate(true)
-                        .custom_flags(libc::O_NOFOLLOW)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                         .mode(e.mode & 0o777);
                     let file = o.open(&target).with_context(|| target.display().to_string())?;
+                    // (a pipe would hold this thread for good)
+                    if !file.metadata()?.is_file() {
+                        bail!("{} is not a regular file", target.display());
+                    }
+                    file.set_len(0)?;
                     let mut off = 0;
                     while off < e.size {
-                        let want = (e.size - off).min(4 << 20) as u32;
+                        // (whole chunks: checked against their hashes)
+                        let want = (e.size - off).min(chunk) as u32;
                         v2.read_entry(e, off, want, user.as_deref(), &mut data)
                             .map_err(|errno| {
                                 anyhow!("{vname}:{}: {}", e.path, std::io::Error::from_raw_os_error(errno))
@@ -2457,7 +2615,7 @@ async fn upload_file(
             with_creds(creds.as_ref(), || {
                 Ok(std::fs::OpenOptions::new()
                     .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(&opened)?)
             })
         })
@@ -2790,6 +2948,20 @@ mod tests {
             src: false,
             hashes: vec!["00".repeat(32); size.div_ceil(CHUNK) as usize],
         }
+    }
+
+    #[test]
+    fn paths_and_what_they_cover() {
+        let deep = |n: usize| vec!["d"; n].join("/");
+        assert!(valid_path("a/b.txt") && valid_path(&deep(MAX_DEPTH)) && valid_path(&"n".repeat(MAX_NAME)));
+        for bad in ["", "/a", "a//b", "a/../b", "a/.", "a\0b"] {
+            assert!(!valid_path(bad), "{bad:?}");
+        }
+        assert!(!valid_path(&deep(MAX_DEPTH + 1)) && !valid_path(&"n".repeat(MAX_NAME + 1)));
+        let gone = HashSet::from(["a/b", "c"]);
+        assert!(covered(&gone, "a/b") && covered(&gone, "a/b/x/y") && covered(&gone, "c/z"));
+        assert!(!covered(&gone, "a") && !covered(&gone, "a/bc") && !covered(&gone, "cc/z"));
+        assert!(!covered(&HashSet::new(), "a"));
     }
 
     #[test]

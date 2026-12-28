@@ -146,7 +146,12 @@ const IDLE_END: std::time::Duration = std::time::Duration::from_secs(600);
 /// arguments for that process (it gets `--serve-to`), `env`: password logins for it.
 pub fn background(args: &[std::ffi::OsString], env: Option<(&str, String)>) -> Result<serde_json::Value> {
     let dir = std::env::temp_dir().join(format!("meshvpn-viewer-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir)?;
+    // The file has the viewer's address with its secret.
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(&dir)?;
     let file = dir.join("viewer.json");
     let exe = crate::update::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
@@ -296,14 +301,18 @@ fn own_port(s: &TcpStream) -> u16 {
 fn peer_is_us(port: u16, ours: u16) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        let Ok(mut table) = std::fs::read_to_string("/proc/net/tcp") else {
             return true;
         };
+        // An IPv6 socket may connect to 127.0.0.1 too: it is in the other table.
+        table.push_str(&std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default());
+        const MAPPED: &str = "0000000000000000FFFF0000";
         let (local, remote) = (format!("0100007F:{port:04X}"), format!("0100007F:{ours:04X}"));
         let me = unsafe { libc::geteuid() };
-        let owner = table.lines().skip(1).find_map(|l| {
+        let owner = table.lines().find_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            (f.len() > 7 && f[1] == local && f[2] == remote).then(|| f[7].parse::<u32>().ok())
+            let is = |a: &str, b: &str| a.strip_prefix(MAPPED).unwrap_or(a) == b;
+            (f.len() > 7 && is(f[1], &local) && is(f[2], &remote)).then(|| f[7].parse::<u32>().ok())
         });
         match owner {
             Some(Some(uid)) => uid == me || uid == 0,

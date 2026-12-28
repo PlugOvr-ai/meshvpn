@@ -262,6 +262,17 @@ pub(crate) fn diagnose(
     )
 }
 
+fn presentable(s: &WhySide) -> bool {
+    use crate::proto::clean_text;
+    clean_text(&s.name)
+        && clean_text(&s.nat)
+        && s.nat_text.len() <= 512
+        && !s.nat_text.chars().any(char::is_control)
+        && s.ipv6.len() <= 32
+        && s.candidates.len() <= 32
+        && s.ipv6.iter().chain(&s.candidates).all(|t| clean_text(t))
+}
+
 impl Node {
     fn why_side(&self, st: &State, nonce: u64, peer: &NodeId) -> WhySide {
         let (nat, ipv6) = self.nat_report(st);
@@ -330,6 +341,7 @@ impl Node {
             if !st.udp_paths.get(&peer).is_some_and(|p| p.usable()) {
                 Self::why_start(&mut st, peer);
                 st.why_seen.insert(nonce);
+                st.why_mine.insert(nonce);
                 let req = WhyReq {
                     nonce,
                     from: self.ident.id,
@@ -354,6 +366,7 @@ impl Node {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let mut st = self.state.lock().unwrap();
+        st.why_mine.remove(&nonce);
         let there = st.why_replies.remove(&nonce);
         let here = self.why_side(&st, nonce, &peer);
         st.why_counts.remove(&peer);
@@ -416,8 +429,8 @@ impl Node {
         };
         let mut st = self.state.lock().unwrap();
         if asker == self.ident.id {
-            // Only a test this node runs, and not one of its own requests' leftovers.
-            if st.why_seen.contains(&side.nonce) && st.why_replies.len() < 16 {
+            // Only a test this node runs right now; what it says is shown on a terminal.
+            if st.why_mine.contains(&side.nonce) && presentable(&side) {
                 st.why_replies.insert(side.nonce, side);
             }
             return;

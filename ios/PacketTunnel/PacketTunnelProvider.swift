@@ -23,10 +23,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        let conf = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
+        // Another join than the one this folder is from: the network left before (its keys, its
+        // state) goes first. The mark is written before joining, so an invite is used once.
+        if let join = conf["join"] as? String {
+            let mark = URL(fileURLWithPath: self.dir).appendingPathComponent("join-id")
+            if (try? String(contentsOf: mark, encoding: .utf8)) != join {
+                try? FileManager.default.removeItem(atPath: self.dir)
+                try? join.write(toFile: self.dir + "/join-id", atomically: true, encoding: .utf8)
+            }
+        }
         let dir = self.dir
         // First start: join with the invite the app saved in the VPN configuration.
         if meshvpn_joined(dir) == 0 {
-            let conf = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
             guard let invite = conf["invite"] as? String else {
                 completionHandler(Self.error("no invite - join a network in the app first"))
                 return

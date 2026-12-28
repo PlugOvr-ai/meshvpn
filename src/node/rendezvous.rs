@@ -49,6 +49,8 @@ const MIN_STORED: u32 = 8;
 const MIN_RELAYS: usize = 3;
 /// Addresses found are tried for this long.
 pub(super) const HINT_TTL: Duration = Duration::from_secs(2 * 3600);
+/// Addresses of newcomers tried at a time.
+const MAX_NEWCOMER_HINTS: usize = 32;
 /// BEP 44 values are at most 1000 bytes.
 const MAX_VALUE: usize = 1000;
 const MAX_ENDPOINTS: usize = 6;
@@ -653,7 +655,13 @@ impl Node {
                 info!("rendezvous: new node {id} is at {} - connecting", found.ep.join(", "));
             }
             for e in found.ep {
-                st.backoff.remove(&format!("boot:{e}"));
+                // Only once: whoever has the entry's key could name any address, again and again.
+                if !st.newcomer_hints.contains_key(&e) {
+                    if st.newcomer_hints.len() >= MAX_NEWCOMER_HINTS {
+                        continue;
+                    }
+                    st.backoff.remove(&format!("boot:{e}"));
+                }
                 st.newcomer_hints.insert(e, Instant::now());
             }
         }

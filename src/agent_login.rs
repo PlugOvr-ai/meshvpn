@@ -155,8 +155,10 @@ impl Remote {
                 .filter_map(|(n, p)| p.join().unwrap_or(false).then_some(*n))
                 .collect()
         });
+        // The password asked for the first is tried on all of them: they are all named.
+        let all: Vec<String> = refused.iter().map(|n| self.destination(n)).collect();
         for n in refused {
-            self.password_login(n);
+            self.password_login(n, &all);
         }
     }
 
@@ -168,12 +170,13 @@ impl Remote {
             && !node.is_self
             && !cfg!(windows)
             && can_ask()
-            && self.password_login(node)
+            && self.password_login(node, &[self.destination(node)])
     }
 
     /// One password login to `node`: with the password asked for an earlier node, else asked
     /// now; if that one doesn't work here, ssh asks for this node's own.
-    fn password_login(&self, node: &NodeView) -> bool {
+    /// `all`: the logins this password is for, named in the prompt.
+    fn password_login(&self, node: &NodeView, all: &[String]) -> bool {
         let mut st = self.logins.0.lock().unwrap();
         st.load();
         if st.sockets.contains_key(&node.name) {
@@ -182,7 +185,15 @@ impl Remote {
         let dest = self.destination(node);
         if !st.asked {
             st.asked = true;
-            let prompt = format!("No SSH key login to {dest}.\nPassword (used for the other nodes too; Enter skips): ");
+            let which = if all.len() > 1 {
+                "used for all of them"
+            } else {
+                "used for further nodes too"
+            };
+            let prompt = format!(
+                "No SSH key login to {}.\nPassword ({which}; Enter skips): ",
+                all.join(", ")
+            );
             match read_password(&prompt) {
                 Ok(Some(p)) if !p.is_empty() => st.password = Some(p),
                 Ok(None) => std::process::exit(130), // Ctrl+C

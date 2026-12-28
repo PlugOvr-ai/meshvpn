@@ -285,7 +285,8 @@ impl Remote {
         if let Some(path) = self.logins.socket(self, node) {
             c.arg("-S").arg(path).args(["-o", "ControlMaster=no"]);
         }
-        c.arg(self.destination(node)).arg(script);
+        // `--`: a script may start with a dash.
+        c.arg("--").arg(self.destination(node)).arg(script);
         c
     }
 

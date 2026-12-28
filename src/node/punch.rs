@@ -101,8 +101,17 @@ impl Node {
             _ => vec![],
         };
         out.retain(|a| matches!(a.ip(), IpAddr::V6(ip) if global(&ip)));
+        out.retain(|a| Self::may_punch(st, a));
         out.truncate(6);
         out
+    }
+
+    /// Not where something else answered (other failures are normal here: nothing gets through
+    /// until both sides try).
+    fn may_punch(st: &State, a: &SocketAddr) -> bool {
+        st.addr_backoff
+            .get(&a.to_string())
+            .is_none_or(|b| b.delay < NOT_A_NODE_BACKOFF || b.next <= Instant::now())
     }
 
     /// Starts punching runs towards nodes we have no link to (every few seconds).
@@ -159,13 +168,23 @@ impl Node {
         let started = Instant::now();
         let port = self.punch_port();
         let mut targets = targets;
+        // Addresses where something else answers (a node's record names a stranger's server).
+        let mut strangers: HashMap<SocketAddr, u32> = HashMap::new();
         while started.elapsed() < RUN && !self.linked(&id) && !self.leaving.load(Ordering::Relaxed) {
             // Addresses found meanwhile (the node moved, the rendezvous just told us where to)
             // count at once, not only in the next run.
-            let now = self.punch_addresses(&self.state.lock().unwrap(), &id);
-            if !now.is_empty() && now != targets {
-                debug!("hole punching: {} is at {now:?} now", id.short());
-                targets = now;
+            {
+                let st = self.state.lock().unwrap();
+                let now = self.punch_addresses(&st, &id);
+                // (none: a node that is only joining, its addresses are the ones we were given)
+                if !now.is_empty() && now != targets {
+                    debug!("hole punching: {} is at {now:?} now", id.short());
+                    targets = now;
+                }
+                targets.retain(|a| Self::may_punch(&st, a));
+            }
+            if targets.is_empty() {
+                return;
             }
             // All addresses at once (one of them may be the one the other side tries right now).
             let mut attempts = tokio::task::JoinSet::new();
@@ -197,7 +216,17 @@ impl Node {
                         self.clone().serve(est).await;
                         return;
                     }
-                    Err(e) => debug!("hole punching: {target}: {e:#}"),
+                    Err(e) => {
+                        debug!("hole punching: {target}: {e:#}");
+                        // A crossed connect may fail like this once or twice, a node doesn't always.
+                        if e.chain().any(|c| c.to_string().starts_with(NOT_A_NODE)) {
+                            let n = strangers.entry(target).or_default();
+                            *n += 1;
+                            if *n >= 3 {
+                                Self::addr_failed(&mut self.state.lock().unwrap(), &target.to_string(), &e);
+                            }
+                        }
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;

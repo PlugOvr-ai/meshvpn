@@ -140,7 +140,7 @@ impl Driver {
                 if p.is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", String::from_utf8_lossy(&p))
+                    format!(": {}", clean(&String::from_utf8_lossy(&p)))
                 }
             ),
             S_INIT => {
@@ -152,7 +152,7 @@ impl Driver {
                 let v: Value = serde_json::from_slice(&p).unwrap_or_default();
                 self.has_sound = v["audio"].as_bool().unwrap_or(false);
             }
-            S_NOTICE => eprintln!("desktop: {}", String::from_utf8_lossy(&p)),
+            S_NOTICE => eprintln!("desktop: {}", clean(&String::from_utf8_lossy(&p))),
             S_AUDIO => {
                 if let Some(s) = &mut self.sound
                     && p.first() == Some(&2)
@@ -651,6 +651,9 @@ pub fn run(target: &Target, actions: &[String], json_out: bool) -> Result<()> {
     Ok(())
 }
 
+/// The node's text on our terminal: no control characters.
+use crate::portmap::clean;
+
 fn print_result(v: &Value) {
     match v["action"].as_str().unwrap_or("") {
         "shot" => println!("{} ({}x{})", v["file"].as_str().unwrap_or(""), v["width"], v["height"]),
@@ -659,7 +662,7 @@ fn print_result(v: &Value) {
                 println!(
                     "{:>10}  {}{}",
                     w["id"],
-                    w["title"].as_str().unwrap_or(""),
+                    clean(w["title"].as_str().unwrap_or("")),
                     if w["active"] == true { "  (active)" } else { "" }
                 );
             }

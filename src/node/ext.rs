@@ -11,6 +11,9 @@ fn safe_option(o: &str) -> bool {
 
 /// The largest document a node accepts (a policy for thousands of devices fits easily).
 const MAX_DOC: usize = 512 * 1024;
+/// Documents of all kinds: every node keeps them all, and tells each new neighbor.
+const MAX_KINDS: usize = 256;
+const MAX_DOCS: usize = 8 << 20;
 /// Messages older than this are dropped (they are only signed, not otherwise replay-proof).
 const MESSAGE_AGE_MS: u64 = 120_000;
 
@@ -118,6 +121,14 @@ impl Node {
         &self.dir
     }
 
+    /// Room for a document of this kind and size? A newer version of one we have always fits (it
+    /// may take rights away).
+    fn doc_fits(st: &State, kind: &str, len: usize) -> bool {
+        st.docs.contains_key(kind)
+            || (st.docs.len() < MAX_KINDS
+                && st.docs.values().map(|(_, s)| s.data.len()).sum::<usize>() + len <= MAX_DOCS)
+    }
+
     pub(crate) fn ext_publish(&self, kind: &str, data: String) -> Result<Doc> {
         if data.len() > MAX_DOC {
             bail!("document too large ({} bytes, at most {MAX_DOC})", data.len());
@@ -141,6 +152,12 @@ impl Node {
             },
             &self.ident,
         );
+        if !Self::doc_fits(&st, kind, signed.data.len()) {
+            bail!(
+                "too many documents in this network (at most {MAX_KINDS}, {} MB in all)",
+                MAX_DOCS >> 20
+            );
+        }
         st.docs.insert(kind.into(), (doc.clone(), signed.clone()));
         self.broadcast(&st, &frame(T_DOC, &serde_json::to_vec(&signed).unwrap()), None);
         drop(st);
@@ -165,6 +182,10 @@ impl Node {
             .get(&body.doc.kind)
             .is_some_and(|(d, _)| d.version >= body.doc.version)
         {
+            return false;
+        }
+        if !Self::doc_fits(st, &body.doc.kind, signed.data.len()) {
+            debug!("no room for the document {:?}", body.doc.kind);
             return false;
         }
         st.docs.insert(body.doc.kind.clone(), (body.doc, signed));

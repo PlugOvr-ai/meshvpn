@@ -129,6 +129,10 @@ impl Bar {
             ("Disconnect", Action::Disconnect),
         ];
         let cw = self.char_w;
+        // Long names must not push the buttons off the screen.
+        let buttons: i16 = labels.iter().map(|(l, _)| l.len() as i16 * cw + 3 * PAD).sum();
+        let room = (at.2.max(200).min(i16::MAX as u16) as i16 - buttons - 3 * PAD).max(0) / cw.max(1);
+        self.text.truncate(room as usize);
         let mut x = PAD + self.text.len() as i16 * cw + 2 * PAD;
         self.buttons.clear();
         for (label, action) in labels {

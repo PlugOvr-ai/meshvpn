@@ -117,7 +117,7 @@ impl Node {
 
     /// Reserves `count` idle GPUs, or exactly `indices`.
     pub fn gpu_reserve(
-        &self,
+        self: &Arc<Self>,
         count: Option<u32>,
         indices: Option<Vec<u32>>,
         ttl_ms: u64,
@@ -179,7 +179,7 @@ impl Node {
                     .map(|g| g.index)
                     .collect();
                 if idle.len() < n {
-                    let busy = gpus.len() - reserved.len() - idle.len();
+                    let busy = gpus.len().saturating_sub(reserved.len() + idle.len());
                     bail!(
                         "{} needed, but only {} of the {} GPUs on {} are free ({} reserved, {busy} busy)",
                         n,
@@ -202,7 +202,7 @@ impl Node {
             owner,
         };
         st.leases.push(lease.clone());
-        self.announce(&mut st);
+        self.leases_changed(&mut st);
         let mine = st.leases.clone();
         drop(st);
         if let Some((f, map)) = &mut shared {
@@ -226,7 +226,7 @@ impl Node {
         )
     }
 
-    pub fn gpu_release(&self, id: &str, caller: &crate::ext::Caller) -> Result<Lease> {
+    pub fn gpu_release(self: &Arc<Self>, id: &str, caller: &crate::ext::Caller) -> Result<Lease> {
         let mut st = self.state.lock().unwrap();
         if st.foreign_leases.iter().any(|l| l.id == id) {
             bail!("reservation {id} was made in another network on this machine - release it there");
@@ -238,14 +238,14 @@ impl Node {
             .ok_or_else(|| anyhow!("reservation {id} not found on {}", st.my_name))?;
         Self::lease_mine(&st.leases[pos], caller)?;
         let lease = st.leases.remove(pos);
-        self.announce(&mut st);
+        self.leases_changed(&mut st);
         drop(st);
         self.save_state();
         self.share_leases();
         Ok(lease)
     }
 
-    pub fn gpu_renew(&self, id: &str, ttl_ms: u64, caller: &crate::ext::Caller) -> Result<Lease> {
+    pub fn gpu_renew(self: &Arc<Self>, id: &str, ttl_ms: u64, caller: &crate::ext::Caller) -> Result<Lease> {
         let mut st = self.state.lock().unwrap();
         Self::prune_leases(&mut st);
         let my_name = st.my_name.clone();
@@ -257,7 +257,7 @@ impl Node {
         Self::lease_mine(lease, caller)?;
         lease.expires = now_ms().saturating_add(ttl_ms.min(MAX_LEASE_MS));
         let lease = lease.clone();
-        self.announce(&mut st);
+        self.leases_changed(&mut st);
         drop(st);
         self.save_state();
         self.share_leases();

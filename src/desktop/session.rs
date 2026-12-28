@@ -86,6 +86,30 @@ pub fn runtime_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Whoever sits at the shared screen made it view only: that holds when the viewers connect
+/// anew, for an hour after the last one came or went.
+const VIEW_ONLY_KEPT: Duration = Duration::from_secs(3600);
+
+fn view_only_file() -> Result<PathBuf> {
+    Ok(session_dir("screen")?.join("view-only"))
+}
+
+fn view_only_kept() -> bool {
+    view_only_file()
+        .and_then(|f| Ok(std::fs::metadata(f)?.modified()?))
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < VIEW_ONLY_KEPT))
+}
+
+fn keep_view_only(on: bool) {
+    if let Ok(f) = view_only_file() {
+        let _ = if on {
+            std::fs::write(f, b"")
+        } else {
+            std::fs::remove_file(f)
+        };
+    }
+}
+
 /// Where a session of `mode` keeps its files: the shared screen apart from the desktop of its
 /// own, so both can run at once.
 fn session_dir(mode_name: &str) -> Result<PathBuf> {
@@ -1857,7 +1881,7 @@ impl Desk {
             oy: 0,
             notice: None,
             bar: None,
-            view_only: false,
+            view_only: shared && view_only_kept(),
             last_raise: Instant::now(),
             audio: None,
             shots: vec![],
@@ -2012,7 +2036,7 @@ impl Desk {
                     inflight: 0,
                     local: false,
                     video: false,
-                    who: "someone".into(),
+                    who: String::new(),
                     audio: false,
                     opus: false,
                     agent: false,
@@ -2097,7 +2121,10 @@ impl Desk {
         match kind {
             C_HELLO => {
                 let v: serde_json::Value = serde_json::from_slice(p).unwrap_or_default();
-                if let (Some(who), Some(c)) = (v["who"].as_str(), self.clients.iter_mut().find(|c| c.id == from)) {
+                if let (Some(who), Some(c)) = (v["who"].as_str(), self.clients.iter_mut().find(|c| c.id == from))
+                    // `desktop attach` says it first; the viewer behind it can't change it.
+                    && c.who.is_empty()
+                {
                     c.who = who.chars().take(64).collect();
                     info!("viewer: {}", c.who);
                 }
@@ -3440,6 +3467,7 @@ impl Desk {
 
     fn set_view_only(&mut self, on: bool) {
         self.view_only = on;
+        keep_view_only(on);
         info!("view only: {on}");
         let text: &[u8] = if on {
             b"The person at the screen made this view only."
@@ -3457,7 +3485,17 @@ impl Desk {
         if !self.screen || self.clients.is_empty() {
             return;
         }
-        let who: Vec<String> = self.clients.iter().map(|c| c.who.clone()).collect();
+        let who: Vec<String> = self
+            .clients
+            .iter()
+            .map(|c| {
+                if c.who.is_empty() {
+                    "someone".into()
+                } else {
+                    c.who.clone()
+                }
+            })
+            .collect();
         let text = super::bar::describe(&who, self.view_only);
         let setup_w = self.conn.setup().roots[0].width_in_pixels;
         let at = self
@@ -3996,7 +4034,7 @@ pub(super) mod files {
 
     /// One part of an upload; the finished file replaces `path` atomically. Some(result) at the end.
     pub fn write(p: &[u8]) -> (u32, Option<Result<(), String>>) {
-        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
         let id = u32_at(p, 0);
         let (Some(off), Some(total)) = (p.get(4..12), p.get(12..20)) else {
             return (id, Some(Err("bad upload".into())));
@@ -4013,13 +4051,23 @@ pub(super) mod files {
         let data = &p[22 + plen..];
         let tmp = upload_tmp(&path);
         let r: std::io::Result<bool> = (|| {
-            let f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(offset == 0)
-                .open(&tmp)?;
+            // In a directory others may write to, the name could be theirs, or a link.
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            if offset == 0 {
+                let _ = std::fs::remove_file(&tmp);
+                open.create_new(true);
+            }
+            let f = open.open(&tmp)?;
             f.write_all_at(data, offset)?;
             if offset + data.len() as u64 >= total {
+                // A file that is replaced keeps its mode (a script stays executable, a private
+                // file private).
+                if let Ok(m) = std::fs::symlink_metadata(&path)
+                    && m.is_file()
+                {
+                    f.set_permissions(std::fs::Permissions::from_mode(m.mode() & 0o777))?;
+                }
                 drop(f);
                 std::fs::rename(&tmp, &path)?;
                 return Ok(true);
