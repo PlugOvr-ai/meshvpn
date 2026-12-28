@@ -1232,6 +1232,11 @@ fn assign_ips6<'a>(
 }
 
 impl Node {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn id(&self) -> NodeId {
+        self.ident.id
+    }
+
     // ----------------------------------------------------------------------------- own record
 
     fn endpoints(&self, st: &State) -> Vec<String> {

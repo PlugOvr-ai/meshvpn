@@ -5,10 +5,6 @@ use super::*;
 use crate::volume::{Def, KIND_PREFIX};
 
 impl Node {
-    pub fn id(&self) -> NodeId {
-        self.ident.id
-    }
-
     /// Every volume definition.
     pub fn volume_defs(&self) -> Vec<Def> {
         let st = self.state.lock().unwrap();
