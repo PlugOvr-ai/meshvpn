@@ -773,6 +773,19 @@ pub struct Rotation {
     pub banned: Vec<(NodeId, String)>,
     pub envelopes: Vec<Envelope>,
     pub at: u64,
+    /// Which of how many parts: one link message holds the envelopes of ~300 members. Each has
+    /// some of the bans and envelopes.
+    #[serde(default)]
+    pub part: u16,
+    #[serde(default = "one_part")]
+    pub parts: u16,
+}
+
+/// Parts of one key change at most (some 50000 members).
+pub const MAX_ROTATION_PARTS: u16 = 256;
+
+fn one_part() -> u16 {
+    1
 }
 
 /// A rotation signed by the member that issued it.
@@ -794,6 +807,9 @@ impl SignedRotation {
         verify(&r.issuer, self.data.as_bytes(), &unb64(&self.sig)?)?;
         if r.net != net {
             bail!("key rotation of another network");
+        }
+        if r.parts > MAX_ROTATION_PARTS || r.part >= r.parts.max(1) {
+            bail!("key rotation with bad parts");
         }
         Ok(r)
     }

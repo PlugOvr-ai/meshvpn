@@ -46,7 +46,7 @@ pub(super) struct Admitted {
     pub ticket: Ticket,
 }
 
-fn witness_bytes(claim: &SignedDoc) -> Vec<u8> {
+pub(super) fn witness_bytes(claim: &SignedDoc) -> Vec<u8> {
     let mut v = b"meshvpn witness v1\n".to_vec();
     v.extend_from_slice(claim.data.as_bytes());
     v
@@ -590,24 +590,19 @@ impl Node {
         }
         let fresh = now.saturating_sub(claim.at) < FRESH_MS;
         let mut msg = msg;
-        if !fresh {
-            // Members see the tickets in the claims they pass on, so a member's word counts only
-            // while the ticket is still valid, and a client's never; an admin's always.
-            let witnessed = msg.witness.as_ref().is_some_and(|(w, sig)| {
-                let trusted = Self::admitted(st, w)
-                    && (Self::is_admin(st, w) || (Self::client_of(st, w).is_none() && ticket.expires > now));
-                trusted
-                    && *w != claim.node
-                    && crate::keys::unb64(sig)
-                        .ok()
-                        .is_some_and(|s| crate::keys::verify(w, &witness_bytes(&msg.claim), &s).is_ok())
-            });
-            if !witnessed {
-                bail!("the admission is too old and nobody vouched for it - ask an admin for a new invite");
-            }
-        } else if msg.witness.is_none() {
-            let sig = crate::keys::b64(&self.ident.sign(&witness_bytes(&msg.claim)));
-            msg.witness = Some((self.ident.id, sig));
+        // Members see the tickets in the claims they pass on, so a member's word counts only
+        // while the ticket is still valid, and a client's never; an admin's always.
+        let witnessed = msg.witness.as_ref().is_some_and(|(w, sig)| {
+            let trusted = Self::admitted(st, w)
+                && (Self::is_admin(st, w) || (Self::client_of(st, w).is_none() && ticket.expires > now));
+            trusted
+                && *w != claim.node
+                && crate::keys::unb64(sig)
+                    .ok()
+                    .is_some_and(|s| crate::keys::verify(w, &witness_bytes(&msg.claim), &s).is_ok())
+        });
+        if !witnessed && !fresh {
+            bail!("the admission is too old and nobody vouched for it - ask an admin for a new invite");
         }
         // Single use: the earliest `uses` claims on a ticket win, everywhere alike.
         let mut rivals: Vec<(u64, NodeId)> = st
@@ -658,10 +653,16 @@ impl Node {
             bail!("{}", used(st, &winners));
         }
         // A late claim (only vouched for) never pushes out a node already admitted with the
-        // same invite: its time is the claimer's word.
-        if !fresh && rivals.len() > ticket.uses.max(1) as usize {
+        // same invite: its time is the claimer's word. Nor does one that no member has taken
+        // yet: whoever has a copy of a used invite could date it back. One a member took (while
+        // the two were apart, or both joined at once) counts by its time, everywhere alike.
+        if (!fresh || !witnessed) && rivals.len() > ticket.uses.max(1) as usize {
             let others: Vec<NodeId> = rivals.iter().map(|(_, n)| *n).collect();
             bail!("{}", used(st, &others));
+        }
+        if fresh && !witnessed {
+            let sig = crate::keys::b64(&self.ident.sign(&witness_bytes(&msg.claim)));
+            msg.witness = Some((self.ident.id, sig));
         }
         for (_, loser) in rivals.iter().skip(ticket.uses.max(1) as usize) {
             let name = self.name_of(st, loser);
@@ -834,7 +835,7 @@ impl Node {
         self.make_claim_at(ticket, ticket_key, now_ms())
     }
 
-    fn make_claim_at(&self, ticket: SignedDoc, ticket_key: Option<&str>, at: u64) -> Claim {
+    pub(super) fn make_claim_at(&self, ticket: SignedDoc, ticket_key: Option<&str>, at: u64) -> Claim {
         let proof = ticket
             .open::<Ticket>(|t| t.issuer)
             .ok()

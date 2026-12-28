@@ -621,6 +621,62 @@ fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
     Some(p)
 }
 
+/// Whether the other side may name `rel` when asked for `name`: that itself or something below
+/// it (`.`: anything). It decides which files are written here.
+fn asked_for(name: &str, rel: &str) -> bool {
+    name == "." || rel == name || rel.strip_prefix(name).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Unpacks the entries of `small` (listed before, relative to `dir`) from the other side's tar
+/// stream; whatever else is in it is left out: a link it adds could lead the files written
+/// afterwards elsewhere.
+fn unpack_listed(
+    archive: &mut tar::Archive<impl Read>,
+    dir: &Path,
+    small: &HashMap<String, Kind>,
+) -> Result<(), String> {
+    let plain = |p: &Path| {
+        let p = p.to_string_lossy().into_owned();
+        p.strip_prefix("./").map(String::from).unwrap_or(p)
+    };
+    for entry in archive.entries().map_err(|e| format!("unpacking: {e}"))? {
+        let mut entry = entry.map_err(|e| format!("unpacking: {e}"))?;
+        let rel = plain(&entry.path().map_err(|e| format!("unpacking: {e}"))?);
+        let t = entry.header().entry_type();
+        let ok = match small.get(&rel) {
+            Some(Kind::Link) => t.is_symlink(),
+            Some(Kind::File) if t.is_hard_link() => entry
+                .link_name()
+                .ok()
+                .flatten()
+                .is_some_and(|l| small.get(&plain(&l)) == Some(&Kind::File)),
+            Some(Kind::File) => t.is_file() || t.is_gnu_sparse() || t.is_contiguous(),
+            _ => false,
+        };
+        if ok && !entry.unpack_in(dir).map_err(|e| format!("unpacking {rel}: {e}"))? {
+            return Err(format!("{rel}: refused (outside the destination)"));
+        }
+    }
+    Ok(())
+}
+
+/// Opens a partial file: a new one, or (`more`) one to continue. Never through a link.
+fn open_part(p: &Path, more: bool) -> Result<std::fs::File, String> {
+    let mut o = std::fs::OpenOptions::new();
+    if more {
+        o.append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    } else {
+        o.write(true).create_new(true);
+    }
+    let f = o.open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!("{}: not a regular file", p.display()));
+    }
+    Ok(f)
+}
+
 /// Creates the directories of `rel` below `dir`: existing ones must be directories, not links
 /// (which could lead elsewhere).
 fn make_dirs(dir: &Path, rel: &str) -> Result<(), String> {
@@ -755,8 +811,13 @@ fn download_once(
             }
             e
         })
+        // (another copy's partial files, there)
+        .filter(|e| !e.rel.ends_with(PART))
         .collect();
     for e in &entries {
+        if !asked_for(&name, &e.rel) {
+            return Err(format!("{}: refused ({} was asked for)", e.rel, name).into());
+        }
         if inside(dir, &e.rel).is_none() {
             return Err(format!("{}: refused (outside the destination)", e.rel).into());
         }
@@ -807,12 +868,13 @@ fn download_once(
         let script = format!("{cd}\ntar -cf - --null -T -");
         let to = dir.to_path_buf();
         let t = tally.clone();
+        let listed: HashMap<String, Kind> = small.iter().map(|e| (e.rel.clone(), e.kind)).collect();
         let sink: Sink = Box::new(move |out| {
             let mut archive = tar::Archive::new(t.reader(out));
             archive.set_preserve_permissions(false);
             archive.set_preserve_ownerships(false);
             archive.set_unpack_xattrs(false);
-            let r = archive.unpack(&to).map_err(|e| format!("unpacking: {e}"));
+            let r = unpack_listed(&mut archive, &to, &listed);
             let _ = std::io::copy(&mut archive.into_inner(), &mut std::io::sink());
             r
         });
@@ -850,24 +912,17 @@ fn download_once(
         let t = tally.clone();
         let want = e.size - off;
         let sink: Sink = Box::new(move |out| {
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .map_err(|e| format!("{}: {e}", p.display()))?;
+            let mut f = open_part(&p, off > 0)?;
             std::io::copy(&mut t.reader(out).take(want), &mut f).map_err(|e| format!("{}: {e}", p.display()))?;
             f.flush().map_err(|e| e.to_string())
         });
         let o = run_watched(remote.command(n, &script), None, Some(sink), &tally.moved, stall);
         step(o, &e.rel)?;
-        let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let got = std::fs::symlink_metadata(&part).map(|m| m.len()).unwrap_or(0);
         if got != e.size {
             return Err(format!("{}: {got} of {} bytes (changed on {}?)", e.rel, e.size, n.name).into());
         }
-        let f = std::fs::File::options()
-            .write(true)
-            .open(&part)
-            .map_err(|err| format!("{}: {err}", part.display()))?;
+        let f = open_part(&part, true)?;
         let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(e.mtime.max(0) as u64));
         #[cfg(unix)]
         {
@@ -937,6 +992,60 @@ mod tests {
         let bsd = "Regular File|12|1700000001|644|./a\n";
         assert_eq!(parse_listing(bsd).unwrap()[0].kind, Kind::File);
         assert!(parse_listing("garbage").is_err());
+    }
+
+    /// The other side decides what its tar stream holds, not what is written here.
+    #[cfg(unix)]
+    #[test]
+    fn unpacks_only_what_was_listed() {
+        let base = std::env::temp_dir().join(format!("meshvpn-cp-{:x}", rand::random::<u64>()));
+        let dir = base.join("dest");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = base.join("victim");
+        std::fs::write(&victim, "mine").unwrap();
+        let part = part_rel("d/big", 9, 7);
+        let mut b = tar::Builder::new(vec![]);
+        let link = |b: &mut tar::Builder<Vec<u8>>, name: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            b.append_link(&mut h, name, &victim).unwrap();
+        };
+        let file = |b: &mut tar::Builder<Vec<u8>>, name: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(2);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, &b"hi"[..]).unwrap();
+        };
+        link(&mut b, &part);
+        file(&mut b, "./d/a");
+        file(&mut b, "./d/unasked");
+        link(&mut b, "./d/b"); // listed as a file
+        link(&mut b, "./d/l");
+        let listed = HashMap::from([
+            ("d/a".to_string(), Kind::File),
+            ("d/b".to_string(), Kind::File),
+            ("d/l".to_string(), Kind::Link),
+        ]);
+        let bytes = b.into_inner().unwrap();
+        unpack_listed(&mut tar::Archive::new(&bytes[..]), &dir, &listed).unwrap();
+        let there = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok();
+        assert_eq!(std::fs::read(dir.join("d/a")).unwrap(), b"hi");
+        assert!(there("d/l"));
+        assert!(!there("d/unasked") && !there("d/b") && !there(&part));
+
+        // A partial file that is a link is not written through, new or continued.
+        std::os::unix::fs::symlink(&victim, dir.join(&part)).unwrap();
+        assert!(open_part(&dir.join(&part), true).is_err());
+        assert!(open_part(&dir.join(&part), false).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"mine");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_what_was_asked_for() {
+        assert!(asked_for("d", "d") && asked_for("d", "d/a") && asked_for(".", "x/y"));
+        assert!(!asked_for("d", "dd") && !asked_for("d", ".bashrc") && !asked_for("d", "e/d"));
     }
 
     #[test]

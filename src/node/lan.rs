@@ -5,7 +5,7 @@
 //! kernel mode). Only the devices named are reachable, not the rest of the LAN; the addresses
 //! are the mesh's own, so LANs with the same range (192.168.1.0/24 everywhere) don't clash.
 
-use super::exit::{enable_forwarding, iptables_marked, need_iptables, run};
+use super::exit::{clamp_mss, enable_forwarding, iptables_marked, need_iptables, run};
 use super::*;
 use crate::proto::{LanDevice, MAX_LAN_DEVICES};
 
@@ -71,25 +71,7 @@ fn rules(iface: &str, d: &LanDevice, on: bool) -> Result<()> {
         true,
     )?;
     for (dir, side, addr) in [("-i", "-d", &lan32), ("-o", "-s", &lan32)] {
-        r(
-            "mangle",
-            "FORWARD",
-            &[
-                dir,
-                iface,
-                side,
-                addr,
-                "-p",
-                "tcp",
-                "--tcp-flags",
-                "SYN,RST",
-                "SYN",
-                "-j",
-                "TCPMSS",
-                "--clamp-mss-to-pmtu",
-            ],
-            false,
-        )?;
+        clamp_mss(&[dir, iface, side, addr], on, COMMENT)?;
     }
     Ok(())
 }
@@ -166,7 +148,10 @@ impl Node {
         }
         enable_forwarding()?;
         for d in devices {
-            rules(self.lan_iface(), d, true)?;
+            if let Err(e) = rules(self.lan_iface(), d, true) {
+                clear_rules();
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -201,7 +186,12 @@ impl Node {
 
     /// Saves `devices`, sets the rules and tells the network.
     fn lan_apply(&self, devices: Vec<LanDevice>) -> Result<()> {
-        self.lan_system(&devices)?;
+        if let Err(e) = self.lan_system(&devices) {
+            // The devices from before keep working.
+            let before = self.state.lock().unwrap().lan_mine.clone();
+            let _ = self.lan_system(&before);
+            return Err(e);
+        }
         let mut cfg = Config::load(&self.dir)?;
         cfg.lan_devices = devices.clone();
         cfg.save(&self.dir)?;

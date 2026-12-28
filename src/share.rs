@@ -402,13 +402,51 @@ pub fn share(store: &Store, path: &Path, name: Option<String>) -> Result<Stored>
 // ---------------------------------------------------------------------------------------------
 // Serving
 
+/// Proves the network key to the server of `nonce`.
 fn auth_tag(key: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
     *blake3::keyed_hash(&blake3::derive_key("meshvpn share auth v1", key), nonce).as_bytes()
 }
 
-/// Tags on the answers of one connection: each over its number on the connection, its length
-/// and its bytes, so none can be forged, changed, replayed or reordered by whoever sits on the
-/// path without the network key.
+/// The keys of a share connection over a LAN, from both nodes' own keys and both nonces: only
+/// the two know them (another member, who has the network key too, doesn't).
+struct LanKeys([u8; 32]);
+
+impl LanKeys {
+    /// None: no record of `peer` (whose own key goes into them).
+    fn new(
+        node: &Node,
+        peer: &crate::keys::NodeId,
+        net_key: &[u8; 32],
+        server: &[u8; 32],
+        client: &[u8; 32],
+    ) -> Option<LanKeys> {
+        let mut context = net_key.to_vec();
+        context.extend_from_slice(server);
+        context.extend_from_slice(client);
+        node.share_link_key(peer, &context).map(LanKeys)
+    }
+
+    fn of(&self, what: &str) -> [u8; 32] {
+        *blake3::keyed_hash(&self.0, what.as_bytes()).as_bytes()
+    }
+
+    fn answers(&self) -> Mac {
+        Mac {
+            key: self.of("answers"),
+            n: 0,
+        }
+    }
+
+    fn requests(&self) -> Mac {
+        Mac {
+            key: self.of("requests"),
+            n: 0,
+        }
+    }
+}
+
+/// Tags on what one side of a connection sends: each over its number on the connection, its
+/// length and its bytes, so nothing can be forged, changed, replayed or reordered on the path.
 #[derive(Clone)]
 pub(crate) struct Mac {
     key: [u8; 32],
@@ -416,15 +454,6 @@ pub(crate) struct Mac {
 }
 
 impl Mac {
-    fn new(net_key: &[u8; 32], server: &[u8; 32], client: &[u8; 32], id: &crate::keys::NodeId) -> Mac {
-        let mut h = blake3::Hasher::new_keyed(&blake3::derive_key("meshvpn share answers v1", net_key));
-        h.update(server).update(client).update(&id.0);
-        Mac {
-            key: *h.finalize().as_bytes(),
-            n: 0,
-        }
-    }
-
     /// The tag of the next answer: `len` (its length, or `MISSING`) and its bytes.
     pub(crate) fn tag(&mut self, len: u64, data: &[u8]) -> [u8; 16] {
         let mut h = blake3::Hasher::new_keyed(&self.key);
@@ -437,7 +466,7 @@ impl Mac {
         let want = self.tag(len, data);
         // (all bytes compared, however early one differs)
         if want.iter().zip(tag).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
-            bail!("an answer that doesn't carry the network's tag");
+            bail!("a message without the other node's tag");
         }
         Ok(())
     }
@@ -461,24 +490,8 @@ mod ktls {
         rec_seq: [u8; 8],
     }
 
-    /// The keys of both directions (server to client, client to server); None: no record of
-    /// `peer` (whose own key goes into them).
-    pub(super) fn keys(
-        node: &super::Node,
-        peer: &crate::keys::NodeId,
-        net_key: &[u8; 32],
-        server: &[u8; 32],
-        client: &[u8; 32],
-    ) -> Option<([u8; 32], [u8; 32])> {
-        let mut context = net_key.to_vec();
-        context.extend_from_slice(server);
-        context.extend_from_slice(client);
-        let k = node.share_link_key(peer, &context)?;
-        Some((
-            *blake3::keyed_hash(&k, b"server to client").as_bytes(),
-            *blake3::keyed_hash(&k, b"client to server").as_bytes(),
-        ))
-    }
+    pub(super) const TO_CLIENT: &str = "server to client";
+    pub(super) const TO_SERVER: &str = "client to server";
 
     /// The kernel's TLS on the socket, keys not set yet (bytes pass as they are until then).
     /// False: none here (no `tls` module).
@@ -572,17 +585,16 @@ async fn answer(w: &mut tokio::net::tcp::OwnedWriteHalf, mac: &mut Option<Mac>, 
 #[serde(rename_all = "snake_case")]
 enum Req {
     /// The first line of every connection: which node the client is, signed over the server's
-    /// nonce. The network key alone opens nothing - a banned node still has one, and so does
+    /// id and nonce and the rest of this line (`said`). The network key alone opens nothing - a banned node still has one, and so does
     /// whoever holds an invite that was used long ago.
     ///
-    /// `nonce` (the client's) and `mac`: every answer after the hello carries a tag of a key
-    /// both derive from the network key and both nonces (`Mac`). The client asks for it on a
-    /// LAN path, where nothing else vouches for the answers; volume requests need it there.
+    /// `nonce` (the client's) and `mac`: every answer, and every request after the hello,
+    /// carries a tag (`Mac`, `LanKeys`). The client asks for it on a LAN path, where nothing
+    /// else vouches for them; without it only `Sink` is served there.
     Hello {
         id: crate::keys::NodeId,
         sig: String,
-        #[serde(default)]
-        nonce: Option<String>,
+        nonce: String,
         #[serde(default)]
         mac: bool,
         /// The client can encrypt in the kernel (TLS records, `ktls`): the server answers the
@@ -658,6 +670,13 @@ enum Req {
     },
 }
 
+/// What the hello's signature covers besides the server's id and nonce.
+fn said(nonce: &[u8; 32], mac: bool, tls: bool) -> Vec<u8> {
+    let mut m = nonce.to_vec();
+    m.extend_from_slice(&[mac as u8, tls as u8]);
+    m
+}
+
 /// How long each side waits for the other's part of the greeting.
 const GREETING: Duration = Duration::from_secs(10);
 /// A connection without a request for this long is closed.
@@ -673,6 +692,25 @@ async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> Result<Opti
         bail!("request too long or cut off");
     }
     Ok(Some(line))
+}
+
+/// The tag that follows a request line or its body, with `mac`.
+async fn check_tag<R: tokio::io::AsyncRead + Unpin>(r: &mut R, mac: &mut Option<Mac>, data: &[u8]) -> Result<()> {
+    if let Some(m) = mac {
+        let mut tag = [0u8; 16];
+        tokio::time::timeout(GREETING, r.read_exact(&mut tag)).await??;
+        m.check(data.len() as u64, data, &tag)?;
+    }
+    Ok(())
+}
+
+/// The `len` bytes that follow a request line.
+#[cfg(target_os = "linux")]
+async fn read_body<R: tokio::io::AsyncRead + Unpin>(r: &mut R, mac: &mut Option<Mac>, len: u32) -> Result<Vec<u8>> {
+    let mut data = vec![0u8; len as usize];
+    tokio::time::timeout(Duration::from_secs(60), r.read_exact(&mut data)).await??;
+    check_tag(r, mac, &data).await?;
+    Ok(data)
 }
 
 fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -724,7 +762,7 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
         bail!("not a member of this network");
     };
     // Through the mesh (its address, or the userspace stack from loopback): the tunnel vouches
-    // for the answers. Over a LAN, the tags do.
+    // for both sides. Over a LAN, the tags do.
     let tunnel = s
         .peer_addr()
         .is_ok_and(|a| crate::node::is_overlay(a.ip()) || a.ip().is_loopback());
@@ -734,6 +772,7 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
         .await??
         .ok_or_else(|| anyhow!("closed before the hello"))?;
     let mut mac = None;
+    let mut requests = None;
     #[allow(unused_mut)]
     let mut tls = false;
     let peer = match serde_json::from_slice::<Req>(&hello)? {
@@ -743,59 +782,53 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
             nonce: theirs,
             mac: tags,
             tls: want_tls,
-        } if node.share_admits(&id, version, &nonce, &sig) => {
-            let theirs = theirs.as_deref().and_then(|n| crate::keys::Key32::from_hex(n).ok());
-            if tags {
-                let theirs = theirs.ok_or_else(|| anyhow!("tags asked for without a nonce"))?;
-                mac = Some(Mac::new(&key, &nonce, &theirs.0, &id));
+        } => {
+            let theirs = crate::keys::Key32::from_hex(&theirs)?;
+            if !node.share_admits(&id, version, &nonce, &said(&theirs.0, tags, want_tls), &sig) {
+                bail!("{id} is not admitted to this network (or older than 0.34.39)");
             }
+            let lan = if tags {
+                let k = LanKeys::new(node, &id, &key, &nonce, &theirs.0)
+                    .ok_or_else(|| anyhow!("{id} is not known here yet"))?;
+                mac = Some(k.answers());
+                Some(k)
+            } else {
+                None
+            };
             // The kernel's TLS (its receiving side before the answer: the client's next bytes
             // are records), else the tags.
             #[cfg(target_os = "linux")]
-            let keys = match theirs {
-                Some(theirs) if want_tls && !tunnel => ktls::keys(node, &id, &key, &nonce, &theirs.0)
-                    .filter(|(_, from_client)| ktls::start(w.as_ref(), from_client).is_ok()),
-                _ => None,
-            };
-            #[cfg(not(target_os = "linux"))]
-            let _ = (want_tls, theirs);
-            #[cfg(target_os = "linux")]
-            if let Some((to_client, _)) = keys {
+            if let Some(k) = &lan
+                && want_tls
+                && !tunnel
+                && ktls::start(w.as_ref(), &k.of(ktls::TO_SERVER)).is_ok()
+            {
                 answer(&mut w, &mut mac, Some(b"tls")).await?;
-                ktls::set(w.as_ref(), true, &to_client)?;
+                ktls::set(w.as_ref(), true, &k.of(ktls::TO_CLIENT))?;
                 mac = None;
                 tls = true;
-            } else {
-                answer(&mut w, &mut mac, Some(&[])).await?;
             }
-            #[cfg(not(target_os = "linux"))]
-            answer(&mut w, &mut mac, Some(&[])).await?;
+            if !tls {
+                answer(&mut w, &mut mac, Some(&[])).await?;
+                requests = lan.map(|k| k.requests());
+            }
             id
         }
-        Req::Hello { id, .. } => bail!("{id} is not admitted to this network"),
         _ => bail!("no hello (a node older than 0.33.1?)"),
     };
     let vouched = tunnel || mac.is_some() || tls;
     #[cfg(target_os = "linux")]
     let who = |user: Option<String>| crate::volume::Who { node: peer, user };
-    #[cfg(not(target_os = "linux"))]
-    let _ = peer;
     while let Some(line) = tokio::time::timeout(IDLE, read_line(&mut r)).await?? {
+        check_tag(&mut r, &mut requests, &line).await?;
         let req = serde_json::from_slice::<Req>(&line)?;
-        // Volume answers decide what nodes keep and show: never unvouched for.
-        if !vouched
-            && matches!(
-                req,
-                Req::VolHead { .. }
-                    | Req::VolManifest { .. }
-                    | Req::VolState { .. }
-                    | Req::VolNudge { .. }
-                    | Req::VolRead { .. }
-                    | Req::VolPut { .. }
-                    | Req::VolCommit { .. }
-            )
-        {
-            bail!("volume requests over a LAN need tagged answers (a node older than 0.34.2?)");
+        // (a measurement gives nothing away; it sends no tags, so whoever sits on the path
+        // could go on with its connection)
+        if !vouched && !matches!(req, Req::Sink) {
+            bail!("requests over a LAN need tags");
+        }
+        if !node.share_member(&peer, version) {
+            bail!("{peer} is no longer admitted to this network");
         }
         let data: Option<Vec<u8>> = match req {
             Req::Hello { .. } => bail!("a second hello"),
@@ -885,8 +918,7 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
                     answer(&mut w, &mut mac, None).await?;
                     return Ok(()); // (its bytes are not read: the connection ends)
                 }
-                let mut data = vec![0u8; len as usize];
-                tokio::time::timeout(Duration::from_secs(60), r.read_exact(&mut data)).await??;
+                let data = read_body(&mut r, &mut requests, len).await?;
                 let (n, who) = (node.clone(), who(user));
                 match tokio::task::spawn_blocking(move || n.volumes.put(&vol, &who, &id, chunk, &hash, &data)).await? {
                     Ok(()) => Some(vec![]),
@@ -910,8 +942,7 @@ async fn serve_conn(node: &Arc<Node>, mut s: TcpStream) -> Result<()> {
                     answer(&mut w, &mut mac, Some(a.to_string().as_bytes())).await?;
                     return Ok(());
                 }
-                let mut data = vec![0u8; len as usize];
-                tokio::time::timeout(Duration::from_secs(60), r.read_exact(&mut data)).await??;
+                let data = read_body(&mut r, &mut requests, len).await?;
                 let answer = match serde_json::from_slice(&data) {
                     Ok(c) => match node.volumes.commit(&vol, &who(user), c).await {
                         Ok(v) => serde_json::json!({ "version": v }),
@@ -1031,8 +1062,27 @@ pub struct Holder {
 struct Conn {
     lines: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
     w: tokio::net::tcp::OwnedWriteHalf,
-    /// The answers carry tags (a LAN path).
+    /// The answers carry tags (a LAN path without the kernel's TLS), and the requests.
     mac: Option<Mac>,
+    requests: Option<Mac>,
+}
+
+/// A request and the bytes that follow it, with their tags.
+async fn send(c: &mut Conn, req: &Req, body: Option<&[u8]>) -> Result<()> {
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    if let Some(m) = &mut c.requests {
+        let tag = m.tag(line.len() as u64, &line);
+        line.extend_from_slice(&tag);
+    }
+    if let Some(b) = body {
+        line.extend_from_slice(b);
+        if let Some(m) = &mut c.requests {
+            line.extend_from_slice(&m.tag(b.len() as u64, b));
+        }
+    }
+    c.w.write_all(&line).await?;
+    Ok(())
 }
 
 async fn dial(node: &Node, h: &Holder) -> Result<TcpStream> {
@@ -1044,16 +1094,10 @@ async fn dial(node: &Node, h: &Holder) -> Result<TcpStream> {
 }
 
 /// The client's side of the greeting: a tag of the network key over the server's nonce, then
-/// (`hello`) which node this is, signed over the same nonce. With `tags` (a LAN path to node
-/// `server`) the connection is encrypted in the kernel from then on, or (where either has no
-/// kernel TLS) the answers carry tags.
-async fn greet(
-    node: &Node,
-    stream: TcpStream,
-    hello: bool,
-    tags: bool,
-    server: Option<&crate::keys::NodeId>,
-) -> Result<Conn> {
+/// which node this is, signed for `server` alone. With `tags` (a LAN path) the connection is
+/// encrypted in the kernel from then on, or (where either has no kernel TLS) requests and
+/// answers carry tags.
+async fn greet(node: &Node, stream: TcpStream, tags: bool, server: &crate::keys::NodeId) -> Result<Conn> {
     stream.set_nodelay(true).ok();
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
@@ -1065,62 +1109,57 @@ async fn greet(
         .next()
         .ok_or_else(|| anyhow!("no network key"))?;
     w.write_all(&auth_tag(&key, &nonce)).await?;
-    let mut c = Conn { lines: r, w, mac: None };
-    if hello {
-        let (id, sig) = node.share_proof(&nonce);
-        let mut mine = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut mine);
-        if tags {
-            c.mac = Some(Mac::new(&key, &nonce, &mine, &id));
+    let mut mine = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut mine);
+    let lan = if tags {
+        let k = LanKeys::new(node, server, &key, &nonce, &mine);
+        Some(k.ok_or_else(|| anyhow!("{server} is not known here yet"))?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let tls = lan.is_some() && ktls::attach(w.as_ref());
+    #[cfg(not(target_os = "linux"))]
+    let tls = false;
+    let (id, sig) = node.share_proof(server, &nonce, &said(&mine, tags, tls));
+    let hello = Req::Hello {
+        id,
+        sig,
+        nonce: crate::keys::Key32(mine).hex(),
+        mac: tags,
+        tls,
+    };
+    let mut c = Conn {
+        lines: r,
+        w,
+        mac: lan.as_ref().map(LanKeys::answers),
+        requests: None,
+    };
+    let answer = match tokio::time::timeout(GREETING, request(&mut c, &hello)).await {
+        Ok(Ok(Some(a))) => a,
+        _ => bail!("refused (a meshvpn older than 0.34.39 there? Update it)"),
+    };
+    let Some(lan) = lan else { return Ok(c) };
+    #[cfg(target_os = "linux")]
+    if tls && answer == b"tls" {
+        // (the server sends nothing more before our next request)
+        if !c.lines.buffer().is_empty() {
+            bail!("bytes after the hello's answer");
         }
-        #[cfg(target_os = "linux")]
-        let keys = match server {
-            Some(server) if tags => {
-                ktls::keys(node, server, &key, &nonce, &mine).filter(|_| ktls::attach(c.w.as_ref()))
-            }
-            _ => None,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let _ = server;
-        let hello = Req::Hello {
-            id,
-            sig,
-            nonce: Some(crate::keys::Key32(mine).hex()),
-            mac: tags,
-            #[cfg(target_os = "linux")]
-            tls: keys.is_some(),
-            #[cfg(not(target_os = "linux"))]
-            tls: false,
-        };
-        let answer = match tokio::time::timeout(GREETING, request(&mut c, &hello)).await {
-            Ok(Ok(Some(a))) => a,
-            _ => bail!("the hello was not accepted"),
-        };
-        #[cfg(target_os = "linux")]
-        if let Some((from_server, to_server)) = keys
-            && answer == b"tls"
-        {
-            // (the server sends nothing more before our next request)
-            if !c.lines.buffer().is_empty() {
-                bail!("bytes after the hello's answer");
-            }
-            ktls::set(c.w.as_ref(), false, &from_server)?;
-            ktls::set(c.w.as_ref(), true, &to_server)?;
-            c.mac = None;
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = answer;
+        ktls::set(c.w.as_ref(), false, &lan.of(ktls::TO_CLIENT))?;
+        ktls::set(c.w.as_ref(), true, &lan.of(ktls::TO_SERVER))?;
+        c.mac = None;
+        return Ok(c);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = answer;
+    c.requests = Some(lan.requests());
     Ok(c)
 }
 
 async fn connect(node: &Node, h: &Holder) -> Result<Conn> {
-    // Tags on a LAN path; through the mesh the tunnel vouches for the answers.
-    match greet(node, dial(node, h).await?, true, h.lan_ip.is_some(), Some(&h.id)).await {
-        Ok(c) => Ok(c),
-        // A node older than 0.33.1 doesn't know the hello and closes at it: as before, then.
-        Err(_) => greet(node, dial(node, h).await?, false, false, None).await,
-    }
+    // Tags on a LAN path; through the mesh the tunnel vouches for both sides.
+    greet(node, dial(node, h).await?, h.lan_ip.is_some(), &h.id).await
 }
 
 /// Answers are this large at most (the file lists of volumes: `ANSWER_MAX_LIST`).
@@ -1159,9 +1198,7 @@ async fn read_answer(c: &mut Conn, out: &mut Vec<u8>, max: u64) -> Result<bool> 
 /// there is none.
 #[cfg(target_os = "linux")]
 async fn request_into(c: &mut Conn, req: &Req, out: &mut Vec<u8>, len: u32) -> Result<bool> {
-    let mut line = serde_json::to_vec(req)?;
-    line.push(b'\n');
-    c.w.write_all(&line).await?;
+    send(c, req, None).await?;
     let start = out.len();
     let got = read_answer(c, out, len as u64).await?;
     if got && out.len() - start != len as usize {
@@ -1172,9 +1209,7 @@ async fn request_into(c: &mut Conn, req: &Req, out: &mut Vec<u8>, len: u32) -> R
 }
 
 async fn request_max(c: &mut Conn, req: &Req, max: u64) -> Result<Option<Vec<u8>>> {
-    let mut line = serde_json::to_vec(req)?;
-    line.push(b'\n');
-    c.w.write_all(&line).await?;
+    send(c, req, None).await?;
     let mut buf = vec![];
     Ok(read_answer(c, &mut buf, max).await?.then_some(buf))
 }
@@ -1216,9 +1251,12 @@ impl Pool {
         let h = node.holder_of(&peer).ok_or_else(|| anyhow!("offline"))?;
         match tokio::time::timeout(Duration::from_secs(5), connect(node, &h)).await {
             Ok(Ok(c)) => Ok(c),
-            _ => {
+            r => {
                 self.failed.lock().unwrap().insert(peer, Instant::now());
-                bail!("cannot connect to {}", h.name);
+                match r {
+                    Ok(Err(e)) => bail!("cannot connect to {}: {e:#}", h.name),
+                    _ => bail!("cannot connect to {}", h.name),
+                }
             }
         }
     }
@@ -1264,10 +1302,7 @@ impl Pool {
         let mut c = tokio::time::timeout(Duration::from_secs(5), connect(node, &h))
             .await
             .map_err(|_| anyhow!("cannot connect to {}", h.name))??;
-        let mut line = serde_json::to_vec(req)?;
-        line.push(b'\n');
-        line.extend_from_slice(body);
-        c.w.write_all(&line).await?;
+        send(&mut c, req, Some(body)).await?;
         let mut buf = vec![];
         let got = read_answer(&mut c, &mut buf, ANSWER_MAX).await?;
         self.give_back(peer, c);
@@ -1374,12 +1409,18 @@ impl Pool {
     }
 }
 
-/// Throughput over a LAN path, Mbit/s: `streams` connections straight to `ip` (not through the
+/// Throughput over a LAN path, Mbit/s: `streams` connections straight to node `server` at `ip` (not through the
 /// mesh, as NCCL and fetch use it), sending for `secs` seconds.
-pub async fn lan_throughput(node: &Arc<Node>, ip: Ipv4Addr, streams: usize, secs: f64) -> Option<f32> {
+pub async fn lan_throughput(
+    node: &Arc<Node>,
+    server: crate::keys::NodeId,
+    ip: Ipv4Addr,
+    streams: usize,
+    secs: f64,
+) -> Option<f32> {
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..streams {
-        set.spawn(sink_stream(node.clone(), ip, secs));
+        set.spawn(sink_stream(node.clone(), server, ip, secs));
     }
     let mut ok: Vec<(u64, f64)> = vec![];
     while let Some(r) = set.join_next().await {
@@ -1394,19 +1435,11 @@ pub async fn lan_throughput(node: &Arc<Node>, ip: Ipv4Addr, streams: usize, secs
 }
 
 /// One connection of `lan_throughput`: (bytes the other side got, seconds).
-async fn sink_stream(node: Arc<Node>, ip: Ipv4Addr, secs: f64) -> Option<(u64, f64)> {
-    let dial = || async {
-        tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(SocketAddr::from((ip, PORT))))
-            .await
-            .ok()?
-            .ok()
-    };
-    // (the count at the end is not tagged: a measurement, it ends the connection)
-    let mut c = match greet(&node, dial().await?, true, false, None).await {
-        Ok(c) => c,
-        // A node older than 0.33.1 (see `connect`).
-        Err(_) => greet(&node, dial().await?, false, false, None).await.ok()?,
-    };
+async fn sink_stream(node: Arc<Node>, server: crate::keys::NodeId, ip: Ipv4Addr, secs: f64) -> Option<(u64, f64)> {
+    let dial = TcpStream::connect(SocketAddr::from((ip, PORT)));
+    let s = tokio::time::timeout(Duration::from_secs(2), dial).await.ok()?.ok()?;
+    // (no tags: a measurement of the bare path, it ends the connection)
+    let mut c = greet(&node, s, false, &server).await.ok()?;
     c.w.write_all(b"\"sink\"\n").await.ok()?;
     let buf = vec![0u8; 1 << 20];
     let start = Instant::now();
@@ -1623,8 +1656,15 @@ pub async fn fetch(
     let _running = Running(&node.shares, progress.dest.clone());
     // The manifest, from the first holder that has it; it must hash to the id.
     let mut manifest = None;
+    let mut why = String::new();
     for h in &holders {
-        let Ok(mut c) = connect(&node, h).await else { continue };
+        let mut c = match connect(&node, h).await {
+            Ok(c) => c,
+            Err(e) => {
+                why = format!(" ({}: {e:#})", h.name);
+                continue;
+            }
+        };
         if let Ok(Some(m)) = request(&mut c, &Req::Manifest { id: id.into() }).await
             && Manifest::id(&m) == id
             && let Ok(m) = serde_json::from_slice::<Manifest>(&m)
@@ -1633,7 +1673,7 @@ pub async fn fetch(
             break;
         }
     }
-    let manifest = manifest.ok_or_else(|| anyhow!("could not get the manifest of {id} from any holder"))?;
+    let manifest = manifest.ok_or_else(|| anyhow!("could not get the manifest of {id} from any holder{why}"))?;
     *progress.name.lock().unwrap() = manifest.name.clone();
     progress.files.store(manifest.files.len() as u64, Ordering::Relaxed);
     manifest.validate()?;
@@ -1978,6 +2018,48 @@ mod tests {
             safe_destination(&base.join("mine"), None).unwrap();
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Greetings over loopback with tags (as over a LAN without the kernel's TLS).
+    #[tokio::test]
+    async fn greetings_are_for_one_server_and_end_with_a_ban() {
+        let nodes = crate::node::test_net(&["server", "client", "other"]);
+        let (server, client, other) = (&nodes[0], &nodes[1], &nodes[2]);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let s = server.clone();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let s = s.clone();
+                tokio::spawn(async move { serve_conn(&s, c).await });
+            }
+        });
+        let dial = || async { TcpStream::connect(addr).await.unwrap() };
+        let ask = Req::Manifest { id: "none".into() };
+        for tags in [true, false] {
+            let mut c = greet(client, dial().await, tags, &server.id()).await.unwrap();
+            assert_eq!(c.requests.is_some(), tags);
+            for _ in 0..3 {
+                assert!(request(&mut c, &ask).await.unwrap().is_none());
+            }
+            // A greeting for another node opens nothing here (it was passed on).
+            assert!(greet(client, dial().await, tags, &other.id()).await.is_err());
+        }
+        // A request that isn't the client's: refused.
+        let mut c = greet(client, dial().await, true, &server.id()).await.unwrap();
+        c.requests.as_mut().unwrap().key[0] ^= 1;
+        assert!(request(&mut c, &ask).await.is_err());
+        // One the client sent, a second time.
+        let mut c = greet(client, dial().await, true, &server.id()).await.unwrap();
+        assert!(request(&mut c, &ask).await.is_ok());
+        c.requests.as_mut().unwrap().n -= 1;
+        assert!(request(&mut c, &ask).await.is_err());
+        // A ban ends the connections that are open.
+        let mut c = greet(client, dial().await, true, &server.id()).await.unwrap();
+        assert!(request(&mut c, &ask).await.is_ok());
+        server.ban("client").unwrap();
+        assert!(request(&mut c, &ask).await.is_err());
+        assert!(greet(client, dial().await, true, &server.id()).await.is_err());
     }
 
     /// Records both ways with the keys as set; a wrong key is refused (where the kernel has TLS).

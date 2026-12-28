@@ -1417,8 +1417,8 @@ fn stage(vol: &Vol, stop: &AtomicBool) {
             }
         });
         s.failed_files.store(failed.load(Relaxed), Relaxed);
-        // Whatever failed (or didn't fit) is tried again in a while; the rest is done.
-        seen = 0;
+        // Whatever failed (or didn't fit) is tried again in a while (at once with a new list);
+        // else one more look, which finds everything here.
         retry_at = Some(
             Instant::now()
                 + Duration::from_secs(if failed.load(Relaxed) > 0 || full.load(Relaxed) {

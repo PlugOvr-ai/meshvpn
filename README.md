@@ -637,13 +637,13 @@ same instructions automatically when they connect.
 | `meshvpn gpu reserve tag:gpu -n 2 [--for 2h] [--one]` | Reserve GPUs, so no other agent or job takes them: per node (all or nothing), or on the single best node. The node with the GPUs grants it, so reservations never collide. Prints `CUDA_VISIBLE_DEVICES`. Expires unless renewed (`gpu renew`), release with `gpu release`. Advisory, like Slurm without cgroups |
 | `meshvpn launch --gpus 4 tag:gpu -- torchrun ...` | Reserve 4 GPUs per node for the job, set `CUDA_VISIBLE_DEVICES` and `--nproc_per_node`, release them at the end (they expire 15 min after a crashed launcher) |
 | `sudo meshvpn share ./dataset` | Share a dataset or checkpoint (file or directory); prints its id |
-| `sudo meshvpn fetch <id> /data` | Download it **from all nodes that have it at once**, over LAN paths where possible. Every 4 MB chunk is verified, interrupted downloads resume, and the node serves the data afterwards, so each node speeds up the next ones. Only nodes that are members now are served (the network key alone opens nothing): to fetch from a node with 0.33.1 or newer, the fetching node needs 0.33.1 too |
+| `sudo meshvpn fetch <id> /data` | Download it **from all nodes that have it at once**, over LAN paths where possible. Every 4 MB chunk is verified, interrupted downloads resume, and the node serves the data afterwards, so each node speeds up the next ones. Only nodes that are members now are served (the network key alone opens nothing). Nodes older than 0.34.39 and newer ones can't fetch from each other |
 | `meshvpn objects` | Shared objects and which nodes have them |
 
 Notes: a LAN path counts only if the other node actually answers on its LAN address (Docker bridges, VPNs and similar
 interfaces are ignored). Throughput is measured over the encrypted mesh links, while several pairs may test at the same
-time, so take the numbers as approximate. Shared data travels encrypted over the mesh; over a direct LAN path it is
-authenticated (only network members can download) but not encrypted, like NCCL's own traffic. `share` and `fetch` need
+time, so take the numbers as approximate. Shared data travels encrypted over the mesh; over a direct LAN path the kernel
+encrypts it (see *Data path* under Volumes; without the kernel's TLS it is authenticated but not encrypted). `share` and `fetch` need
 root, because the daemon reads and writes the files; fetched files belong to the user who ran `sudo`.
 
 ## Volumes: the nodes' disks as one file system (experimental, Linux)
@@ -688,9 +688,9 @@ sudo meshvpn volume delete imagenet                   # every node unmounts it a
 * **Data path:** between nodes that share a LAN, chunks go straight over it (port 7871, the native interface, like
   NCCL), encrypted by the kernel (TLS records with AES-GCM, the `tls` module; NICs that can, such as Mellanox
   ConnectX-6 Dx and 7, do it themselves). The key comes from both nodes' own keys, so not even another node of the
-  network can read or change what goes between two. Without the kernel's TLS on either node, the answers carry tags
-  instead: nobody can change or forge them, but someone tapping the LAN can see the data. Otherwise through the
-  encrypted mesh. Files read in order are fetched ahead, a few 1 MB pieces at once.
+  network can read or change what goes between two. Without the kernel's TLS on either node, requests and answers carry
+  tags of such a key instead: nobody can change or forge them, but someone tapping the LAN can see the data. Nodes
+  that share no LAN use the encrypted mesh. Files read in order are fetched ahead, a few 1 MB pieces at once.
 * Without root (rootless install) the volume is mounted with `fusermount3` at `~/volumes/NAME` (the package fuse3),
   readable by the user only unless `user_allow_other` is set in `/etc/fuse.conf`; the chunks are in `~/.cache`. As
   root, the chunks are in `/var/lib/meshvpn/volumes`; a tenth of the disk (at least 1 GB) stays free.

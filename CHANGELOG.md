@@ -8,6 +8,45 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.39] - 2026-12-28
+
+Update every node soon: the first entry lets a node you copy from write to your machine. **Nodes
+with 0.34.39 and older ones can't exchange shared files or volume data with each other**, so
+update the nodes that use `share`, `fetch` or volumes together. Everything else keeps working
+between old and new versions.
+
+### Security
+
+- `meshvpn cp` from a node: whoever controls that node could write to any file your account can
+  write, through a link in what it sent, and could send files you hadn't asked for. Now only the
+  files that were asked for and listed are written, and never through a link.
+- Shared files and volumes: a member of the network that another node fetched from could pass that
+  node's greeting on to a third node and fetch there in its name, also from volumes it had no
+  access to. A greeting now counts for one server only.
+- Shared files and volumes over a LAN: someone able to change traffic on the LAN could turn off
+  its encryption and read what was fetched, or, without the kernel's TLS, change requests. What
+  both sides offer is now part of the signed greeting, requests are authenticated as well, and
+  the ways around the greeting for old versions are gone.
+- A single-use invite that was used already: who had a copy of it could join with it by dating the
+  use back, and the node that had joined lost its place. An earlier use now counts only when a
+  trusted member confirms it.
+- A banned node kept its open connections for shared files and volumes. They end with the ban now.
+- A local user on a node could hold up the meshvpn daemon with a special file (a pipe, a device)
+  in `~/.ssh`, or by locking `/etc/hosts.meshvpn-lock`.
+- Dependencies with known problems updated (snow, curve25519-dalek, rsa, p521, russh,
+  rustls-webpki, serde_bencode, url).
+
+### Fixed
+
+- In networks with more than about 300 members, a ban's new network key didn't fit into one
+  message and reached nobody. It is sent in parts now; with more than 200 members, all of them
+  need 0.34.39 for that.
+- `meshvpn fetch` says why no holder could be reached.
+- Volumes: a node whose disk was nearly full, or that couldn't read from the storage, tried again
+  without a pause and kept the processor and the storage busy. It waits 30 seconds now.
+- A new SSH key of a user on a node reaches the other nodes within seconds.
+- `meshvpn lan add` and exit nodes work on kernels without the TCPMSS module (NVIDIA Jetson).
+
 ## [0.34.38] - 2026-12-22
 
 ### Fixed

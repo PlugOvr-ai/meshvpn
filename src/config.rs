@@ -599,6 +599,9 @@ pub struct SavedState {
     /// The latest ban / key rotation, relayed to members that were offline.
     #[serde(default)]
     pub rotation: Option<crate::proto::SignedRotation>,
+    /// Since 0.34.39, in parts (`rotation` is read only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotation_parts: Vec<crate::proto::SignedRotation>,
     /// Managed networks: the admin roster and the admissions of invited nodes.
     #[serde(default)]
     pub roster: Option<crate::proto::SignedDoc>,

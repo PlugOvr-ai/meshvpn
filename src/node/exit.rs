@@ -196,29 +196,36 @@ fn serve_exit(iface: &str, on: bool) -> Result<()> {
         true,
     )?;
     for dir in ["-i", "-o"] {
-        iptables(
-            "mangle",
-            "FORWARD",
-            &[
-                dir,
-                iface,
-                "-p",
-                "tcp",
-                "--tcp-flags",
-                "SYN,RST",
-                "SYN",
-                "-j",
-                "TCPMSS",
-                "--clamp-mss-to-pmtu",
-            ],
-            on,
-            false,
-        )?;
+        clamp_mss(&[dir, iface], on, COMMENT)?;
     }
     if on {
         enable_forwarding()?;
     }
     Ok(())
+}
+
+/// Forwarded TCP connections matching `spec` use segments that fit the mesh. Only a help where
+/// packets that are too big are lost: a node's own connections announce the mesh's size anyway,
+/// so a kernel without TCPMSS (NVIDIA's for Jetson, say) does without.
+pub(super) fn clamp_mss(spec: &[&str], on: bool, comment: &str) -> Result<()> {
+    let clamp = [
+        "-p",
+        "tcp",
+        "--tcp-flags",
+        "SYN,RST",
+        "SYN",
+        "-j",
+        "TCPMSS",
+        "--clamp-mss-to-pmtu",
+    ];
+    let r = iptables_marked("mangle", "FORWARD", &[spec, &clamp].concat(), on, false, comment);
+    match r {
+        Err(e) if on => {
+            info!("this kernel can't adjust TCP segment sizes (TCPMSS), going on without: {e:#}");
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 /// IP forwarding on (an exit, a gateway to LAN devices).

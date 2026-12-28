@@ -200,6 +200,8 @@ def mesh(lab, names, net=None, tags=None, join_args="", admin_args="", env="", e
 
 # What a container needs to mount FUSE file systems (sshfs, the datasets).
 FUSE = ["--device", "/dev/fuse", "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor:unconfined"]
+# Volumes leave a tenth of the disk free: their data in memory, so that a full Docker disk fails nothing.
+ROOM = ["--tmpfs", "/var/lib/meshvpn/volumes:size=4g,mode=0755"]
 
 
 def storage_cluster(lab, names, export=None, rate=None, node_extra=()):
@@ -419,7 +421,7 @@ def test_wsl_proxy(lab):
     wait(lambda: hub_a.online("pc") and web.online("pc"), "pc online in both", 60)
     def get(url, proxy="socks5h://127.0.0.1:1055"):
         return pc.sh(f"curl -s -m8 -x {proxy} {url}", ok=False).stdout
-    check("hello-huba" in get("http://huba:8000/"), "this network's plain name")
+    wait(lambda: "hello-huba" in get("http://huba:8000/"), "this network's plain name", 15)
     check("hello-huba" in get(f"http://{hub_a.ip()}:8000/"), "a mesh address")
     check("hello-web" in get("http://web.lab:8000/"), "another network's name")
     wait(lambda: "hello-web" in get("http://web:8000/"), "a plain name only another network has", 30)
@@ -634,7 +636,7 @@ def test_volume(lab):
     same bytes - while copying, from the other nodes, with a node gone, after a restart; files
     copied in and out from a node outside the group, by a user with SSH access to the nodes
     only, owned by its account there, with their own permissions; removed; read-only."""
-    _, storage, (a, b, c, pc) = storage_cluster(lab, ["a", "b", "c", "pc"])
+    _, storage, (a, b, c, pc) = storage_cluster(lab, ["a", "b", "c", "pc"], node_extra=ROOM)
     storage.sh("mkdir -p /export/ds/sub && cd /export/ds && for i in $(seq 1 300); do "
                "head -c $((i * 1000)) /dev/urandom > sub/f$i.bin; done && head -c 50000000 /dev/urandom > big.bin "
                "&& ln -s big.bin link && chmod 600 sub/f1.bin")
@@ -754,8 +756,8 @@ def test_volume(lab):
 def test_volume_rootless(lab):
     """A volume on a rootless node too (mounted with fusermount3 at ~/volumes), and files copied
     in by a rootless node."""
-    net, (hub, a) = mesh(lab, ["hub", "a"], extra=FUSE)
-    pc = lab.node("pc", [net], caps=False, extra=FUSE)
+    net, (hub, a) = mesh(lab, ["hub", "a"], extra=FUSE + ROOM)
+    pc = lab.node("pc", [net], caps=False, extra=FUSE + ["--tmpfs", "/home/agent/.cache:size=4g,mode=0777"])
     pc.sh("chmod 666 /dev/fuse")
     pc.sh("ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519", user="agent")
     pc.mv(f"join {invite(hub)} --name pc", user="agent")
@@ -1011,6 +1013,7 @@ def test_names(lab):
 
     ip1, ipx = gpu1.ip(), x.ip()
     wait(lambda: named(hub, "gpu1") == ip1, "gpu1 by name", 30)
+    wait(lambda: named(x, "gpu1") == ip1, "x knows gpu1", 30)
     # Another node (admitted before gpu1, and with a newer record) calls itself gpu1 too
     # (`meshvpn rename` refuses a name that is taken; its configuration doesn't).
     p = x.mv("rename gpu1", ok=False)
@@ -2065,6 +2068,21 @@ def test_lan_devices(lab):
     check("meshvpn-lan" not in gw.sh("iptables-save"), "stopping meshvpn should take the rules away")
     gw.up()
     wait(lambda: "hello-nas" in get(client, "http://nas.mesh:8000/"), "the device again after a restart", 60)
+    # a kernel without TCPMSS (Jetson): works without, also for big files
+    gw.mv("lan rm nas")
+    gw.sh("""ipt=$(command -v iptables); multi=$(readlink -f $ipt); rm $ipt; cat > $ipt <<EOF
+#!/bin/sh
+case "\\$*" in *TCPMSS*) echo "Extension TCPMSS revision 0 not supported, missing kernel module?" >&2; exit 4;; esac
+exec $multi iptables "\\$@"
+EOF
+chmod +x $ipt""")
+    gw.mv(f"lan add nas {nas_ip}")
+    rules = gw.sh("iptables-save")
+    check("meshvpn-lan" in rules and "TCPMSS" not in rules, f"rules without TCPMSS: {rules}")
+    nas.sh("head -c 20000000 /dev/urandom > /srv/big")
+    want = nas.sh("sha256sum < /srv/big")
+    wait(lambda: client.sh("curl -s -m30 http://nas.mesh:8000/big | sha256sum", ok=False).stdout == want,
+         "a big file without TCPMSS", 60)
     # removed
     gw.mv("lan rm nas")
     check("meshvpn-lan" not in gw.sh("iptables-save"), "lan rm should take the rules away")
@@ -2518,8 +2536,9 @@ def test_builtin_ssh(lab):
     for n in (box, kbox):
         n.up()
         wait(lambda n=n: n.status().get("ssh_server") == "built-in", f"{n.name}: built-in ssh server active")
-        wait(lambda n=n: "agent@hub" in n.mv("ssh-authorized-keys agent", ok=False).stdout or n.peer("hub")
-             and n.peer("hub")["online"], f"{n.name} knows hub", 60)
+        wait(lambda n=n: n.peer("hub") and n.peer("hub")["online"], f"{n.name} knows hub", 60)
+    # The key was made while hub was running: it goes out within seconds.
+    wait(lambda: "agent@hub" in box.mv("ssh-authorized-keys agent", ok=False).stdout, "hub's new key reaches box", 8)
     for n in ("box", "kbox"):
         wait(lambda n=n: f"{n}.mesh" in hub.sh("cat /var/lib/meshvpn/known_hosts 2>/dev/null; true"),
              f"hub learns {n}'s host key", 60)

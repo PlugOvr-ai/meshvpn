@@ -66,6 +66,9 @@ pub const APP_DNS: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 const OVERLAY_PREFIX: u8 = 10;
 
 const TICK: Duration = Duration::from_secs(10);
+
+/// How often the local users' SSH keys are looked at.
+const SSH_KEYS_EVERY: Duration = Duration::from_secs(3);
 const REANNOUNCE: Duration = Duration::from_secs(30);
 /// Our record again this often when every node takes details apart: it changes rarely by
 /// then, and their digests (`T_DIGEST2`) say who is alive.
@@ -377,6 +380,9 @@ struct State {
     my_details_at: Option<Instant>,
     /// The SSH keys in our record.
     my_ssh_keys: Vec<SshKey>,
+    /// The keys of this machine's accounts as last read: files of its users, so never read
+    /// while the state is locked.
+    local_ssh_keys: Vec<SshKey>,
     /// The `neighbors` of `my_signed`.
     my_neighbors: Vec<NodeId>,
     /// The `udp_neighbors` of `my_signed`.
@@ -412,7 +418,10 @@ struct State {
     /// Network keys by version; `key_version` is the current one.
     keys: HashMap<u32, [u8; 32]>,
     key_version: u32,
-    rotation: Option<(SignedRotation, Rotation)>,
+    rotation: Option<RotationParts>,
+    /// Parts of a newer one that this node has no new key from (yet): the part with its own may
+    /// still come. Passed on once each.
+    rotation_pending: Option<RotationParts>,
     banned: HashMap<NodeId, String>,
     ssh_allow: Vec<crate::config::SshAllow>,
     ssh_allow_all: Vec<String>,
@@ -919,11 +928,16 @@ pub async fn run_with(dir: PathBuf, mut cfg: Config, embedded: Option<Embedded>)
         for d in saved.docs.clone() {
             node.accept_doc(&mut st, d);
         }
-        if let Some(r) = saved.rotation
-            && let Ok(body) = r.verify(&node.net)
-            && body.version == st.key_version
-        {
-            st.rotation = Some((r, body));
+        for r in saved.rotation.into_iter().chain(saved.rotation_parts) {
+            if let Ok(body) = r.verify(&node.net)
+                && body.version == st.key_version
+            {
+                match &mut st.rotation {
+                    Some(p) if p.of(&body) => _ = p.add(r, body),
+                    Some(_) => {}
+                    None => st.rotation = Some(RotationParts::new(r, body)),
+                }
+            }
         }
         let cutoff = now_ms().saturating_sub(FORGET_AFTER_MS);
         for f in saved.forgotten.into_iter().filter(|f| f.at > cutoff) {
@@ -934,6 +948,9 @@ pub async fn run_with(dir: PathBuf, mut cfg: Config, embedded: Option<Embedded>)
         }
         for d in saved.details {
             node.ingest_details(&mut st, d);
+        }
+        if node.cfg.publish_ssh_keys {
+            st.local_ssh_keys = local_ssh_keys();
         }
         node.resign(&mut st);
         node.rebuild(&mut st);
@@ -1029,6 +1046,9 @@ pub async fn run_with(dir: PathBuf, mut cfg: Config, embedded: Option<Embedded>)
     }
     node.ssh_check();
     tokio::spawn(node.clone().tick_loop());
+    if node.cfg.publish_ssh_keys && !node.is_app() {
+        tokio::spawn(node.clone().ssh_keys_loop());
+    }
     // A panic while the state is locked leaves the lock poisoned: every task that takes it
     // afterwards panics too, and the process would stay around doing nothing. It ends instead,
     // so that the service manager starts a fresh one.
@@ -1336,11 +1356,7 @@ impl Node {
         st.my_udp6 = self.udp6_candidates();
         // Two versions: the full record for older nodes, and the core one after it.
         st.my_seq = now_ms().max(st.my_seq + 2);
-        st.my_ssh_keys = if self.cfg.publish_ssh_keys {
-            local_ssh_keys()
-        } else {
-            vec![]
-        };
+        st.my_ssh_keys = st.local_ssh_keys.clone();
         let info = NodeInfo {
             id: self.ident.id,
             noise_pub: self.ident.noise_pub,
@@ -2161,8 +2177,8 @@ impl Node {
         let mut frames = self.admin_frames(st);
         frames.extend(self.doc_frames(st));
         frames.extend(gossip_frames(&all));
-        if let Some((r, _)) = &st.rotation {
-            frames.insert(0, frame(T_ROTATE, &serde_json::to_vec(r).unwrap()));
+        if let Some(r) = &st.rotation {
+            frames.splice(0..0, r.frames());
         }
         let forgotten: Vec<Forget> = st.forgotten.values().cloned().collect();
         for c in forgotten.chunks(256) {
@@ -2731,11 +2747,7 @@ impl Node {
             ));
         }
         out.push_str("\nSSH keys this machine offers to other nodes:\n");
-        let keys = if self.cfg.publish_ssh_keys {
-            local_ssh_keys()
-        } else {
-            vec![]
-        };
+        let keys = &st.my_ssh_keys;
         if keys.is_empty() {
             out.push_str("  (none)\n");
         }
@@ -2831,7 +2843,32 @@ impl Node {
         if st.banned.contains_key(&r.issuer) || !Self::is_admin(st, &r.issuer) {
             return false; // in managed networks only admins ban
         }
-        let current = st.rotation.as_ref().map(|(_, c)| (c.version, c.issuer));
+        if r.version < st.key_version {
+            return false;
+        }
+        let own = r.issuer == self.ident.id || r.envelopes.iter().any(|e| e.to == self.ident.id);
+        // Another part of the one we have, or one more that isn't for us: kept and passed on
+        // (once: a copy coming back is known).
+        let ours = |p: &&mut RotationParts| p.of(&r) && (p.has(r.part) || !own);
+        let mut held = st.rotation.as_mut().filter(ours);
+        if held.is_none() {
+            held = st.rotation_pending.as_mut().filter(ours);
+        }
+        if let Some(held) = held {
+            if !held.add(signed, r.clone()) {
+                return false;
+            }
+            if !own && held.parts.len() == r.parts as usize && !held.seals_for(&self.ident.id) {
+                warn!("the network key was changed and this node did not get the new one (banned?)");
+            }
+            for (id, name) in &r.banned {
+                self.ban_local(st, *id, name);
+            }
+            self.save_keys(st);
+            self.rebuild(st);
+            return true;
+        }
+        let current = st.rotation.as_ref().map(|c| (c.version, c.issuer));
         let newer =
             r.version > st.key_version || (r.version == st.key_version && current < Some((r.version, r.issuer)));
         if !newer {
@@ -2844,12 +2881,23 @@ impl Node {
             self.ban_local(st, *id, name);
         }
         if r.issuer != self.ident.id {
-            // Not passed on (false) when we can't open it: we wouldn't remember it either, so
-            // every copy coming back would look new and go round the mesh again. The nodes that
-            // got their key pass it on.
             let Some(env) = r.envelopes.iter().find(|e| e.to == self.ident.id) else {
-                warn!("the network key was changed and this node did not get the new one (banned?)");
-                return false;
+                if r.parts <= 1 {
+                    // Not passed on: the nodes that got their key do that.
+                    warn!("the network key was changed and this node did not get the new one (banned?)");
+                    return false;
+                }
+                // (of two newer ones, the later: the one that will count)
+                if st
+                    .rotation_pending
+                    .as_ref()
+                    .is_some_and(|p| (p.version, p.issuer) > (r.version, r.issuer))
+                {
+                    return false;
+                }
+                st.rotation_pending = Some(RotationParts::new(signed, r));
+                self.rebuild(st);
+                return true;
             };
             match self.unseal(&r, env) {
                 Some(key) => {
@@ -2865,7 +2913,16 @@ impl Node {
                 }
             }
         }
-        st.rotation = Some((signed, r));
+        let mut parts = RotationParts::new(signed, r);
+        // (parts of one newer still wait on)
+        if let Some(p) = st
+            .rotation_pending
+            .take_if(|p| (p.version, p.issuer) <= (parts.version, parts.issuer))
+            && (p.version, p.issuer) == (parts.version, parts.issuer)
+        {
+            parts.parts.extend(p.parts);
+        }
+        st.rotation = Some(parts);
         self.save_keys(st);
         self.rebuild(st);
         true
@@ -2971,23 +3028,31 @@ impl Node {
             })
             .collect();
         let members = envelopes.len();
-        let rotation = Rotation {
-            net: self.net.clone(),
-            version,
-            issuer: self.ident.id,
-            issuer_noise: self.ident.noise_pub,
-            banned: st.banned.iter().map(|(id, n)| (*id, n.clone())).collect(),
-            envelopes,
-            at: now_ms(),
-        };
-        let signed = SignedRotation::sign(&rotation, &self.ident);
+        let rotation = RotationParts::make(
+            Rotation {
+                net: self.net.clone(),
+                version,
+                issuer: self.ident.id,
+                issuer_noise: self.ident.noise_pub,
+                banned: st.banned.iter().map(|(id, n)| (*id, n.clone())).collect(),
+                envelopes,
+                at: now_ms(),
+                part: 0,
+                parts: 1,
+            },
+            &self.ident,
+        );
         st.keys.insert(version, new_key);
         st.key_version = version;
         st.addr_backoff.clear();
-        st.rotation = Some((signed.clone(), rotation));
+        let frames = rotation.frames();
+        st.rotation = Some(rotation);
+        st.rotation_pending = None;
         self.save_keys(&st);
         self.rebuild(&mut st);
-        self.broadcast(&st, &frame(T_ROTATE, &serde_json::to_vec(&signed).unwrap()), None);
+        for f in &frames {
+            self.broadcast(&st, f, None);
+        }
         drop(st);
         self.save_state();
         self.update_hosts();
@@ -4224,10 +4289,7 @@ impl Node {
                 // An old network key is only good for members that got the new one sealed for
                 // them; they receive it right after connecting.
                 (version < st.key_version
-                    && !st
-                        .rotation
-                        .as_ref()
-                        .is_some_and(|(_, r)| r.envelopes.iter().any(|e| e.to == peer)))
+                    && !st.rotation.as_ref().is_some_and(|r| r.seals_for(&peer)))
                 .then(|| {
                     (
                         format!(
@@ -4750,13 +4812,27 @@ impl Node {
 
     // ----------------------------------------------------------------------------- periodic
 
+    /// A user's new key reaches the others within seconds: made with ssh-keygen, it is used
+    /// right after. Reads the files outside the lock and off the async threads (a home
+    /// directory on a network file system may hang).
+    async fn ssh_keys_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(SSH_KEYS_EVERY).await;
+            let Ok(keys) = tokio::task::spawn_blocking(local_ssh_keys).await else {
+                continue;
+            };
+            let mut st = self.state.lock().unwrap();
+            st.local_ssh_keys = keys;
+            if st.local_ssh_keys != st.my_ssh_keys {
+                self.announce(&mut st);
+            }
+        }
+    }
+
     async fn tick_loop(self: Arc<Self>) {
         let mut last_announce = Instant::now();
         let mut ticks: u64 = 0;
         loop {
-            // A user's new key reaches the others within 30 s, as when records went out that
-            // often (outside the lock: it reads files).
-            let keys = (ticks.is_multiple_of(3) && self.cfg.publish_ssh_keys).then(local_ssh_keys);
             let dials = {
                 let mut st = self.state.lock().unwrap();
                 let ping = frame(T_PING, &(self.started.elapsed().as_micros() as u64).to_be_bytes());
@@ -4767,7 +4843,6 @@ impl Node {
                     }
                 }
                 if last_announce.elapsed() >= self.heartbeat(&st)
-                    || keys.is_some_and(|k| k != st.my_ssh_keys)
                     || self.endpoints(&st) != st.my_endpoints
                     || self.udp_candidates(&st) != st.my_udp
                     || self.udp6_candidates() != st.my_udp6
@@ -4879,7 +4954,12 @@ impl Node {
                 .filter_map(|r| r.details.as_ref().map(|(_, s)| s.clone()))
                 .collect(),
             forgotten: st.forgotten.values().cloned().collect(),
-            rotation: st.rotation.as_ref().map(|(r, _)| r.clone()),
+            rotation: None,
+            rotation_parts: st
+                .rotation
+                .iter()
+                .flat_map(|r| r.parts.values().map(|(s, _)| s.clone()))
+                .collect(),
             roster: st.roster.as_ref().map(|(r, _)| r.clone()),
             endorsements: st.endorsements.values().map(|(d, _)| d.clone()).collect(),
             claims: st.claims.values().map(|a| a.msg.clone()).collect(),
@@ -5102,8 +5182,12 @@ impl Node {
         if !self.cfg.manage_hosts {
             return;
         }
+        // One at a time, so an older block never replaces a newer one. The file is written
+        // without the state: another program may hold it up.
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = WRITING.lock().unwrap();
         let mut aliases = self.ext_host_names();
-        let mut st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap();
         aliases.extend(self.lan_names(&st));
         let v6 = |id: &NodeId| self.my_ip6.map(|_| overlay_ip6(&self.net, id));
         let mut entries = vec![crate::hosts::Entry {
@@ -5135,8 +5219,9 @@ impl Node {
         if block == st.hosts_written {
             return;
         }
+        drop(st);
         match crate::hosts::write(crate::networks::name(&self.dir).as_deref(), Some(&block)) {
-            Ok(()) => st.hosts_written = block,
+            Ok(()) => self.state.lock().unwrap().hosts_written = block,
             Err(e) => warn!("updating /etc/hosts: {e} (set manage_hosts = false to disable)"),
         }
     }
@@ -5924,7 +6009,7 @@ impl Node {
             };
             // Several streams, as NCCL uses it: one TCP stream doesn't fill a fast link.
             let lan_mbps = match lan_ip {
-                Some(ip) if bytes > 0 && direct => crate::share::lan_throughput(&self, ip, 4, 1.5).await,
+                Some(ip) if bytes > 0 && direct => crate::share::lan_throughput(&self, info.id, ip, 4, 1.5).await,
                 _ => None,
             };
             let mut st = self.state.lock().unwrap();
@@ -6002,21 +6087,25 @@ impl Node {
         st.keys.iter().map(|(v, k)| (*v, *k)).collect()
     }
 
-    fn share_hello_bytes(&self, nonce: &[u8; 32]) -> Vec<u8> {
-        let mut m = format!("meshvpn share hello v1\n{}\n", self.net).into_bytes();
+    /// `server`: the node it is said to. Without it (before 0.34.39) that node could pass the
+    /// signature on to another one and be taken for the client there.
+    fn share_hello_bytes(&self, server: &NodeId, nonce: &[u8; 32], said: &[u8]) -> Vec<u8> {
+        let mut m = format!("meshvpn share hello v2\n{}\n", self.net).into_bytes();
+        m.extend_from_slice(&server.0);
         m.extend_from_slice(nonce);
+        m.extend_from_slice(said);
         m
     }
 
-    /// What this node answers a share server's nonce with: its id and its signature.
-    pub fn share_proof(&self, nonce: &[u8; 32]) -> (NodeId, String) {
+    /// What this node answers the nonce of share server `server` with: its id and its signature,
+    /// over `said` too (the rest of the hello).
+    pub fn share_proof(&self, server: &NodeId, nonce: &[u8; 32], said: &[u8]) -> (NodeId, String) {
         (
             self.ident.id,
-            crate::keys::b64(&self.ident.sign(&self.share_hello_bytes(nonce))),
+            crate::keys::b64(&self.ident.sign(&self.share_hello_bytes(server, nonce, said))),
         )
     }
 
-    #[cfg(target_os = "linux")]
     /// The key of a share connection with `peer`: of both nodes' own keys (X25519), so only
     /// the two know it, and bound to `context`. None: no record of `peer`.
     pub fn share_link_key(&self, peer: &NodeId, context: &[u8]) -> Option<[u8; 32]> {
@@ -6025,23 +6114,22 @@ impl Node {
     }
 
     /// May the share client that proved a network key of `version` and signed our `nonce` as
-    /// node `id` fetch here? What a link asks of a node too: not banned, admitted, and with
-    /// an old key only if the new one was sealed for it.
-    pub fn share_admits(&self, id: &NodeId, version: u32, nonce: &[u8; 32], sig: &str) -> bool {
+    /// node `id` fetch here?
+    pub fn share_admits(&self, id: &NodeId, version: u32, nonce: &[u8; 32], said: &[u8], sig: &str) -> bool {
         let Ok(sig) = crate::keys::unb64(sig) else {
             return false;
         };
-        if crate::keys::verify(id, &self.share_hello_bytes(nonce), &sig).is_err() {
-            return false;
-        }
+        crate::keys::verify(id, &self.share_hello_bytes(&self.ident.id, nonce, said), &sig).is_ok()
+            && self.share_member(id, version)
+    }
+
+    /// What a link asks of a node too: not banned, admitted, and with an old key only if the new
+    /// one was sealed for it. Asked before every request: a ban ends open connections.
+    pub fn share_member(&self, id: &NodeId, version: u32) -> bool {
         let st = self.state.lock().unwrap();
         *id == self.ident.id
             || (Self::admitted(&st, id)
-                && (version >= st.key_version
-                    || st
-                        .rotation
-                        .as_ref()
-                        .is_some_and(|(_, r)| r.envelopes.iter().any(|e| e.to == *id))))
+                && (version >= st.key_version || st.rotation.as_ref().is_some_and(|r| r.seals_for(id))))
     }
 
     /// In userspace mode, connections into the mesh go through our own SOCKS proxy.
@@ -6577,6 +6665,84 @@ fn gossip_frames(records: &[SignedInfo]) -> Vec<Vec<u8>> {
     frames
 }
 
+/// A key change after a ban, in as many parts as links need (one, up to 200 members).
+struct RotationParts {
+    version: u32,
+    issuer: NodeId,
+    parts: std::collections::BTreeMap<u16, (SignedRotation, Rotation)>,
+}
+
+impl RotationParts {
+    fn new(signed: SignedRotation, r: Rotation) -> Self {
+        RotationParts {
+            version: r.version,
+            issuer: r.issuer,
+            parts: [(r.part, (signed, r))].into(),
+        }
+    }
+
+    /// `all` in parts of which each fits into one link message.
+    fn make(all: Rotation, ident: &Identity) -> Self {
+        const ENVELOPES: usize = 200;
+        const BANNED: usize = 60;
+        let n = all
+            .envelopes
+            .len()
+            .div_ceil(ENVELOPES)
+            .max(all.banned.len().div_ceil(BANNED))
+            .max(1);
+        let parts = (0..n)
+            .map(|i| {
+                let r = Rotation {
+                    envelopes: all.envelopes.chunks(ENVELOPES).nth(i).unwrap_or_default().to_vec(),
+                    banned: all.banned.chunks(BANNED).nth(i).unwrap_or_default().to_vec(),
+                    part: i as u16,
+                    parts: n as u16,
+                    ..all.clone()
+                };
+                (r.part, (SignedRotation::sign(&r, ident), r))
+            })
+            .collect();
+        RotationParts {
+            version: all.version,
+            issuer: all.issuer,
+            parts,
+        }
+    }
+
+    /// Is `r` a part of this one?
+    fn of(&self, r: &Rotation) -> bool {
+        (self.version, self.issuer) == (r.version, r.issuer)
+    }
+
+    fn has(&self, part: u16) -> bool {
+        self.parts.contains_key(&part)
+    }
+
+    /// Keeps a part; false: it was here.
+    fn add(&mut self, signed: SignedRotation, r: Rotation) -> bool {
+        if self.has(r.part) {
+            return false;
+        }
+        self.parts.insert(r.part, (signed, r));
+        true
+    }
+
+    /// Was the new key sealed for `id`?
+    fn seals_for(&self, id: &NodeId) -> bool {
+        self.parts
+            .values()
+            .any(|(_, r)| r.envelopes.iter().any(|e| e.to == *id))
+    }
+
+    fn frames(&self) -> Vec<Vec<u8>> {
+        self.parts
+            .values()
+            .map(|(s, _)| frame(T_ROTATE, &serde_json::to_vec(s).unwrap()))
+            .collect()
+    }
+}
+
 /// `meshvpn ssh allow everyone ...`
 pub fn is_everyone(who: &str) -> bool {
     matches!(who.trim(), "*" | "everyone" | "all" | "everybody")
@@ -6592,10 +6758,7 @@ fn local_ssh_keys() -> Vec<crate::proto::SshKey> {
         }
         for name in ["id_ed25519", "id_ecdsa", "id_rsa", "id_ed25519_sk", "id_ecdsa_sk"] {
             let private = format!("{home}/.ssh/{name}");
-            let Some(text) = std::fs::read_to_string(format!("{private}.pub"))
-                .ok()
-                .or_else(|| derive_public_key(&private))
-            else {
+            let Some(text) = read_key_file(&format!("{private}.pub")).or_else(|| derive_public_key(&private)) else {
                 continue;
             };
             let key: Vec<&str> = text.split_whitespace().take(2).collect();
@@ -6611,12 +6774,31 @@ fn local_ssh_keys() -> Vec<crate::proto::SshKey> {
     out
 }
 
+/// A small regular file of a user's, or None: the user decides what is there (a pipe or a
+/// device would hold this process up, or fill its memory).
+fn open_key_file(path: &str) -> Option<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NONBLOCK | libc::O_NOCTTY);
+    let f = o.open(path).ok()?;
+    f.metadata().is_ok_and(|m| m.is_file() && m.len() <= 16384).then_some(f)
+}
+
+fn read_key_file(path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_key_file(path)?.take(16384).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// Public key of a private key file that has no `.pub` next to it (common on servers).
 /// Keys with a passphrase are skipped: nothing may prompt here. Cached per file version.
 fn derive_public_key(private: &str) -> Option<String> {
+    use std::io::Read;
     type Cache = HashMap<String, (SystemTime, Option<String>)>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let modified = std::fs::metadata(private).ok()?.modified().ok()?;
+    let modified = open_key_file(private)?.metadata().ok()?.modified().ok()?;
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_default();
     if let Some((m, key)) = cache.get(private)
@@ -6627,11 +6809,27 @@ fn derive_public_key(private: &str) -> Option<String> {
     let key = std::process::Command::new("ssh-keygen")
         .args(["-y", "-P", "", "-f", private])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        .and_then(|mut c| {
+            // (its output is far smaller than the pipe holds)
+            for _ in 0..150 {
+                match c.try_wait() {
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Ok(Some(s)) if s.success() => {
+                        let mut text = String::new();
+                        c.stdout.take()?.take(16384).read_to_string(&mut text).ok()?;
+                        return Some(text.trim().to_string());
+                    }
+                    _ => return None,
+                }
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+            None
+        });
     cache.insert(private.to_string(), (modified, key.clone()));
     key
 }
@@ -6719,6 +6917,78 @@ fn per_source(ip: IpAddr) -> IpAddr {
         }
         other => other,
     }
+}
+
+#[cfg(test)]
+impl Drop for Node {
+    fn drop(&mut self) {
+        // (`test_net`'s own directories)
+        if self.dir.to_string_lossy().contains("/meshvpn-node-") {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+}
+
+/// Nodes of one network that know each other, without links or a network interface.
+#[cfg(test)]
+pub(crate) fn test_net(names: &[&str]) -> Vec<Arc<Node>> {
+    let nodes: Vec<Arc<Node>> = names
+        .iter()
+        .map(|name| {
+            let dir = std::env::temp_dir().join(format!("meshvpn-node-{:x}", rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = Config::new(name.to_string(), "t".into(), [1; 32]);
+            (cfg.publish_ssh_keys, cfg.manage_hosts) = (false, false);
+            cfg.save(&dir).unwrap();
+            let ident = Identity::from_config(&cfg).unwrap();
+            let my_ip = overlay_ip_at(&ident.id, 0);
+            let node = Node {
+                net: cfg.network_id(),
+                my_ip,
+                my_ip6: None,
+                io: PacketIo::App(Arc::new(|_: &[u8]| {})),
+                state: Mutex::new(State::default()),
+                next_link_id: AtomicU64::new(1),
+                want_now: Notify::new(),
+                update_wake: Notify::new(),
+                started: Instant::now(),
+                nonces: replay::Sender::new(&ident.id.0, None),
+                socks: None,
+                shares: crate::share::Store::load(&dir),
+                #[cfg(target_os = "linux")]
+                volumes: crate::volume::Volumes::new(&dir),
+                udp6: None,
+                ext_notify: Notify::new(),
+                udp: None,
+                ssh_cfg: crate::sshserver::config(&ident),
+                ssh_listening: false.into(),
+                dht: Mutex::new(None),
+                leaving: false.into(),
+                saved_hash: Mutex::new(None),
+                ident,
+                dir,
+                cfg,
+            };
+            {
+                let mut st = node.state.lock().unwrap();
+                st.keys = node.cfg.all_keys().unwrap();
+                st.my_name = name.to_string();
+                node.resign(&mut st);
+            }
+            Arc::new(node)
+        })
+        .collect();
+    let signed: Vec<SignedInfo> = nodes
+        .iter()
+        .map(|n| n.state.lock().unwrap().my_signed.clone().unwrap())
+        .collect();
+    for n in &nodes {
+        let mut st = n.state.lock().unwrap();
+        for s in &signed {
+            n.ingest(&mut st, s.clone(), false);
+        }
+    }
+    nodes
 }
 
 #[cfg(test)]
@@ -6905,5 +7175,108 @@ mod tests {
         let locked = keygen("locked", "secret");
         assert_eq!(derive_public_key(&locked), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_ban_reaches_every_member_of_a_big_network() {
+        let nodes = test_net(&["hub", "a", "b"]);
+        let (hub, a, b) = (&nodes[0], &nodes[1], &nodes[2]);
+        {
+            // As many members as one message held no envelopes for.
+            let mut st = hub.state.lock().unwrap();
+            for n in 0..700u32 {
+                let cfg = Config::new(format!("m{n}"), "t".into(), [1; 32]);
+                let ident = Identity::from_config(&cfg).unwrap();
+                let mut info = st.my_signed.as_ref().unwrap().verify(&hub.net).unwrap();
+                (info.id, info.noise_pub, info.name) = (ident.id, ident.noise_pub, format!("m{n}"));
+                assert!(hub.ingest(&mut st, SignedInfo::sign(&info, &ident), false));
+            }
+            for n in 0..150u8 {
+                st.banned.insert(crate::keys::Key32([n; 32]), "x".repeat(63));
+            }
+        }
+        hub.ban("b").unwrap();
+        let frames = hub.state.lock().unwrap().rotation.as_ref().unwrap().frames();
+        assert!(frames.len() >= 4);
+        assert!(frames.iter().all(|f| f.len() <= crate::link::MAX_PLAINTEXT));
+        let key = hub.state.lock().unwrap().keys[&1];
+        for order in [false, true] {
+            let mut frames = frames.clone();
+            if order {
+                frames.reverse();
+            }
+            for node in [a, b] {
+                let mut st = node.state.lock().unwrap();
+                (st.key_version, st.rotation, st.rotation_pending) = (0, None, None);
+                st.keys.remove(&1);
+                for f in &frames {
+                    let s: SignedRotation = serde_json::from_slice(&f[1..]).unwrap();
+                    // Passed on once, whichever part it is.
+                    assert!(node.apply_rotation(&mut st, s.clone()));
+                    assert!(!node.apply_rotation(&mut st, s));
+                }
+            }
+            let st = a.state.lock().unwrap();
+            assert_eq!(st.keys.get(&1), Some(&key));
+            assert_eq!(st.rotation.as_ref().unwrap().frames().len(), frames.len());
+            assert!(st.banned.contains_key(&b.ident.id) && st.banned.len() == 151);
+            assert!(!b.state.lock().unwrap().keys.contains_key(&1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_used_invite_dated_back_takes_no_place() {
+        let nodes = test_net(&["hub", "a", "b", "c"]);
+        let (hub, a, b, c) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+        {
+            // Only hub and a are members; b and c have the same single-use invite.
+            let mut st = hub.state.lock().unwrap();
+            hub.publish_roster(&mut st, vec![hub.ident.id], vec![hub.ident.id, a.ident.id])
+                .unwrap();
+        }
+        let (ticket, _) = hub.issue_ticket(1, 3_600_000, None, None).unwrap();
+        let ticket = ticket.unwrap();
+        let claim = |n: &Node, at| ClaimMsg {
+            claim: SignedDoc::sign(&n.make_claim_at(ticket.clone(), None, at), &n.ident),
+            witness: None,
+        };
+        let now = now_ms();
+        let mut st = hub.state.lock().unwrap();
+        hub.accept_claim(&mut st, claim(b, now)).unwrap().unwrap();
+        // c has a copy and says it was first.
+        assert!(hub.accept_claim(&mut st, claim(c, now - 60_000)).is_err());
+        assert!(Node::admitted(&st, &b.ident.id) && !Node::admitted(&st, &c.ident.id));
+        // Nor with a word that isn't the member's.
+        let mut m = claim(c, now - 50_000);
+        m.witness = Some((a.ident.id, crate::keys::b64(&[0; 64])));
+        assert!(hub.accept_claim(&mut st, m).is_err());
+        // Taken by another member while the two were apart: the earlier one, as everywhere.
+        let mut m = claim(c, now - 40_000);
+        m.witness = Some((
+            a.ident.id,
+            crate::keys::b64(&a.ident.sign(&admin::witness_bytes(&m.claim))),
+        ));
+        assert!(hub.accept_claim(&mut st, m).unwrap().is_some());
+        assert!(!Node::admitted(&st, &b.ident.id) && Node::admitted(&st, &c.ident.id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_users_key_files_hold_nothing_up() {
+        let dir = std::env::temp_dir().join(format!("meshvpn-keys-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let fifo = std::ffi::CString::new(p("fifo")).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("/dev/zero", p("zero")).unwrap();
+        std::fs::write(p("big"), vec![b'a'; 20_000]).unwrap();
+        std::fs::write(p("ok"), "ssh-ed25519 AAAA me").unwrap();
+        for bad in ["fifo", "zero", "big", "none"] {
+            assert_eq!(read_key_file(&p(bad)), None, "{bad}");
+            assert_eq!(derive_public_key(&p(bad)), None, "{bad}");
+        }
+        assert_eq!(read_key_file(&p("ok")).as_deref(), Some("ssh-ed25519 AAAA me"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

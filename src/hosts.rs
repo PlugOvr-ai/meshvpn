@@ -82,6 +82,31 @@ pub fn render_aliases(aliases: &[(String, Ipv4Addr)], taken: &HashSet<String>, s
     out
 }
 
+/// The lock file at `path`, locked; None if it can't be had within 2 s. Only its owner may open
+/// it: whoever can read a file can lock it, and would hold up every change.
+fn lock(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        o.mode(0o600);
+        // One of a version before 0.34.39, open to all (and maybe held): replaced.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.mode() & 0o077 != 0) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let f = o.open(path).ok()?;
+    for _ in 0..40 {
+        match f.try_lock() {
+            Ok(()) => return Some(f),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// `network`: None for the machine's first network, else the further network's name; each has
 /// its own block.
 pub fn write(network: Option<&str>, block: Option<&str>) -> Result<()> {
@@ -95,13 +120,7 @@ pub fn write(network: Option<&str>, block: Option<&str>) -> Result<()> {
     // One meshvpn per network writes its own block: without the lock, two writing at once
     // (both linking up to new nodes) would each put back the file without the other's block.
     // If the lock can't be had, write anyway, as before.
-    let _lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(format!("{HOSTS}.meshvpn-lock"))
-        .ok()
-        .filter(|f| f.lock().is_ok());
+    let _lock = lock(std::path::Path::new(&format!("{HOSTS}.meshvpn-lock")));
     let current = std::fs::read_to_string(HOSTS).unwrap_or_default();
     let mut kept = String::new();
     let mut inside = false;
@@ -141,6 +160,23 @@ pub fn write(network: Option<&str>, block: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_others_can_open_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("meshvpn-lock-{:x}", rand::random::<u64>()));
+        std::fs::write(&p, "").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let held = std::fs::File::open(&p).unwrap();
+        held.lock().unwrap();
+        let ours = lock(&p).expect("not held up by the old one");
+        assert_eq!(ours.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        // Held by another meshvpn: given up after a while, not waited for forever.
+        assert!(lock(&p).is_none());
+        drop(ours);
+        std::fs::remove_file(&p).unwrap();
+    }
 
     #[test]
     fn aliases_never_shadow_node_names() {
