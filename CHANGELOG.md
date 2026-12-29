@@ -8,6 +8,27 @@ puts the section at the top of the release notes.
 Sections: **Added**, **Changed**, **Fixed**, **Security**, **Removed**. Security fixes say what an
 attacker needed and what they could do.
 
+## [0.34.41] - 2026-12-29
+
+### Added
+
+- `meshvpn desktop` on a Mac: Cmd works as Ctrl on the desktop (Cmd+C, V, X, A, Z, click...), and
+  Cmd+V needs no click on the browser's "Paste" button. In a terminal, Cmd+C copies and Cmd+V
+  pastes; Ctrl+C stops the program as always.
+
+### Fixed
+
+- `meshvpn desktop` in the browser: Ctrl+V pastes once. If V was let go before the browser had
+  handed over its clipboard (always so with the "Paste" button of Safari and Firefox), the desktop
+  took the key as held down and pasted again and again. On a Mac, the same happened to any key
+  pressed together with Cmd.
+- `@` and other characters typed with Option on a Mac no longer arrive as Alt+@.
+- Text copied on the desktop reaches this computer's clipboard also where the browser allows that
+  only right after a key or click (Safari), and pasting it on the desktop no longer brings back
+  older text.
+- `meshvpn console`: a line longer than the screen, such as an invite, is copied as one line in
+  your terminal, without line breaks in it.
+
 ## [0.34.40] - 2026-12-28
 
 The less urgent findings of the security audit behind 0.34.39. Old and new versions work together.

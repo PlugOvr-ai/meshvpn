@@ -103,7 +103,7 @@
 <div id="clip" class="menu" hidden>
   <textarea id="clipText" placeholder="Text copied on the desktop appears here; edit and send to paste it there."></textarea>
   <div style="display:flex;gap:6px;margin-top:6px"><button id="clipSend">Send to desktop</button></div>
-  <div class="hint">Ctrl+V on the desktop also pastes from this computer's clipboard (the browser may ask once).</div>
+  <div class="hint">Ctrl+V (on a Mac: Cmd+V) on the desktop also pastes from this computer's clipboard.</div>
 </div>
 <div id="notice" hidden></div>
 <div id="files" hidden>
@@ -221,7 +221,7 @@ function handle(m) {
     case S_CLIPBOARD: {
       const text = dec.decode(p);
       $("clipText").value = text;
-      if (navigator.clipboard && document.hasFocus()) navigator.clipboard.writeText(text).catch(() => {});
+      copied(text);
       break;
     }
     case S_CURSOR: {
@@ -243,6 +243,8 @@ function handle(m) {
 }
 
 function tabs(list) {
+  const front = list.find(w => w.active);
+  activeClass = front ? front.class : "";
   const t = $("tabs"); t.textContent = "";
   for (const w of list) {
     const b = document.createElement("button");
@@ -500,7 +502,9 @@ const SPECIAL = { Enter: 0xff0d, Backspace: 0xff08, Tab: 0xff09, Escape: 0xff1b,
   ShiftLeft: 0xffe1, ShiftRight: 0xffe2, ControlLeft: 0xffe3, ControlRight: 0xffe4,
   AltLeft: 0xffe9, MetaLeft: 0xffeb, MetaRight: 0xffec, OSLeft: 0xffeb, OSRight: 0xffec };
 for (let i = 1; i <= 12; i++) SPECIAL["F" + i] = 0xffbd + i;
+const isMac = /Mac/.test(navigator.platform), isSafari = "GestureEvent" in window;
 function keysym(e) {
+  if (isMac && /^(Meta|OS)/.test(e.code)) return [CMD, 0];
   if (SPECIAL[e.code] && (e.code.startsWith("Shift") || e.code.startsWith("Control") || e.code.startsWith("Alt") || e.code.startsWith("Meta") || e.code.startsWith("OS"))) return [SPECIAL[e.code], 0];
   if (e.key && [...e.key].length === 1) {
     const cp = e.key.codePointAt(0);
@@ -510,13 +514,97 @@ function keysym(e) {
   if (SPECIAL[e.code]) return [SPECIAL[e.code], 0];
   return null;
 }
-function key(down, ks, isChar) { const b = new Uint8Array(6); b[0] = down ? 1 : 0; b[1] = isChar; new DataView(b.buffer).setUint32(2, ks, true); send(C_KEY, b); }
-canvas.addEventListener("keydown", async e => {
+function key(down, ks, isChar) { const b = new Uint8Array(6); b[0] = down ? 1 : 0; b[1] = isChar; new DataView(b.buffer).setUint32(2, ks, true); if (held) held.push(b); else send(C_KEY, b); }
+function tap(k) { key(true, k[0], k[1]); key(false, k[0], k[1]); }
+// On a Mac, Cmd is the desktop's (right) Ctrl: Cmd+C, V, X, A, Z, click... In a terminal, Ctrl+C
+// would stop the program: Cmd+C, V, A and F are Ctrl+Shift there, and other letters do nothing.
+const CMD = 0xffe4, SHIFT = 0xffe1, INSERT = 0xff63;
+let activeClass; // undefined: an older meshvpn on the node doesn't say
+function command(k, e) {
+  const c = k[1] ? e.key.toLowerCase() : "", letter = /^[a-z]$/.test(c), upper = [c.toUpperCase().charCodeAt(0), 1];
+  if (activeClass === undefined && c === "c") tap([INSERT, 0]); // copies too, and stops no program
+  else if (letter && /^(xterm|uxterm|u?rxvt)/.test(activeClass)) {
+    // They have no key for copying, and paste with Shift+Insert.
+    if (c !== "v") return;
+    key(false, CMD, 0); key(true, SHIFT, 0); tap([INSERT, 0]); key(false, SHIFT, 0); key(true, CMD, 0);
+  } else if (letter && /term|konsole|kitty|alacritty|tilix|ghostty|guake|^foot/.test(activeClass)) {
+    if (!"cvaf".includes(c)) return;
+    if (!e.shiftKey) key(true, SHIFT, 0);
+    tap(upper);
+    if (!e.shiftKey) key(false, SHIFT, 0);
+  } else tap(letter && e.shiftKey ? upper : k);
+}
+
+// Keys typed while the browser hands over its clipboard (it may ask first) wait behind the paste.
+// Otherwise "V let go" overtakes "V pressed", and the desktop repeats the paste without end.
+let held = null, onPaste = null;
+async function paste(press, native) {
+  const clip = navigator.clipboard && navigator.clipboard.readText;
+  // What was copied on the desktop and isn't on this computer's clipboard yet is the newest.
+  if (held || unsaved !== null || !(native || clip)) { press(); return; }
+  held = [];
+  // This computer's own paste key brings the text along, without a question.
+  let t = native ? await Promise.race([new Promise(r => { onPaste = r; }), new Promise(r => setTimeout(r, 200))]) : undefined;
+  onPaste = null;
+  if (t === undefined) {
+    t = "";
+    // Safari and Firefox show a "Paste" button first; never clicked, nothing is pasted.
+    const giveUp = new Promise(r => setTimeout(r, 30000, null));
+    try { if (clip) t = await Promise.race([navigator.clipboard.readText(), giveUp]); } catch (_) {}
+  }
+  const later = held; held = null;
+  if (t) send(C_CLIPBOARD, enc.encode(t));
+  if (t !== null) press();
+  for (const b of later) send(C_KEY, b);
+}
+document.addEventListener("paste", e => {
+  if (!onPaste) return;
+  e.preventDefault(); onPaste(e.clipboardData ? e.clipboardData.getData("text/plain") : "");
+});
+// Safari pastes outside of a text field only for a page that says it wants it.
+document.addEventListener("beforepaste", e => { if (document.activeElement === canvas) e.preventDefault(); });
+
+// Text copied on the desktop, for this computer's clipboard. Browsers allow that only right after
+// a key or click: refused, it is tried again with the next one.
+let unsaved = null, onCopied = null;
+function copied(text) {
+  if (onCopied) onCopied(text);
+  else if (document.hasFocus()) { unsaved = text; save(); }
+}
+function save() {
+  const text = unsaved;
+  if (text !== null && navigator.clipboard) navigator.clipboard.writeText(text).then(() => { if (unsaved === text) unsaved = null; }).catch(() => {});
+}
+// Safari wants the request within the key press itself; the text may follow.
+function copySafari() {
+  if (!isSafari || onCopied || !window.ClipboardItem || !navigator.clipboard) return;
+  let text = null;
+  const got = new Promise((ok, no) => { onCopied = t => { onCopied = null; text = t; ok(new Blob([t], { type: "text/plain" })); }; setTimeout(() => { if (text === null) { onCopied = null; no(new Error("nothing copied")); } }, 2000); });
+  got.catch(() => {});
+  try { navigator.clipboard.write([new ClipboardItem({ "text/plain": got })]).catch(() => { if (text !== null) unsaved = text; }); } catch (_) {}
+}
+window.addEventListener("blur", () => { unsaved = null; });
+canvas.addEventListener("mousedown", save);
+
+canvas.addEventListener("keydown", e => {
   if (e.key === "AltGraph" || e.key === "Dead" || e.isComposing) return;
   const k = keysym(e); if (!k) return;
+  save();
+  const cmd = isMac && e.metaKey, letter = e.key.toLowerCase();
+  if ((cmd || e.ctrlKey) && letter === "v") {
+    const native = isMac ? cmd : true;
+    if (!native || e.repeat) e.preventDefault();
+    // One press, one paste, however long the key is down.
+    if (!e.repeat) paste(() => cmd ? command(k, e) : tap(k), native);
+    return;
+  }
   e.preventDefault();
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && navigator.clipboard && navigator.clipboard.readText) {
-    try { const t = await navigator.clipboard.readText(); if (t) send(C_CLIPBOARD, enc.encode(t)); } catch (_) {}
+  if ((cmd || e.ctrlKey) && (letter === "c" || letter === "x") && !e.repeat) copySafari();
+  // A Mac doesn't say when a key is let go while Cmd is down.
+  if (cmd && !/^(Shift|Control|Alt|Meta|OS)/.test(e.code)) { command(k, e); return; }
+  // Option+L is @ on a German Mac: the character alone, as with AltGr below.
+  if (isMac && k[1] && e.altKey && !e.ctrlKey) {
+    for (const [code, pk] of pressed) if (code.startsWith("Alt")) { key(false, pk[0], pk[1]); pressed.delete(code); }
   }
   // AltGr (Windows reports it as Ctrl+Alt): the character alone, without the Ctrl and Alt held
   // for it - the desktop would see Ctrl+@ instead of @.
@@ -526,8 +614,10 @@ canvas.addEventListener("keydown", async e => {
   pressed.set(e.code, k); key(true, k[0], k[1]);
 });
 canvas.addEventListener("keyup", e => {
-  const k = pressed.get(e.code) || keysym(e); if (!k) return;
-  e.preventDefault(); pressed.delete(e.code); key(false, k[0], k[1]);
+  if (!keysym(e) && !pressed.has(e.code)) return;
+  e.preventDefault();
+  const k = pressed.get(e.code); if (!k) return;
+  pressed.delete(e.code); key(false, k[0], k[1]);
 });
 canvas.addEventListener("blur", () => {
   for (const k of pressed.values()) key(false, k[0], k[1]);

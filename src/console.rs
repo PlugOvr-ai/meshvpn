@@ -6,6 +6,8 @@
 //! Switching: Alt+0..9 / Alt+←→, or Ctrl+B then 0..9, n, p, w (close), d (desktop link).
 
 use anyhow::Result;
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
@@ -13,7 +15,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Cell as TableCell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -159,6 +161,7 @@ struct App {
     last_refresh: Instant,
     dirty: Arc<AtomicBool>,
     body: Rect,
+    wraps: Wraps,
     quit: bool,
     viewers: Vec<crate::desktop::client::Viewer>,
 }
@@ -181,6 +184,7 @@ pub fn run(dir: &Path, user: Option<String>) -> Result<()> {
         last_refresh: Instant::now() - Duration::from_secs(60),
         dirty: Arc::new(AtomicBool::new(true)),
         body: Rect::default(),
+        wraps: Wraps::default(),
         quit: false,
         viewers: vec![],
     };
@@ -226,7 +230,15 @@ impl App {
                 }
             }
             if self.dirty.swap(false, Ordering::Relaxed) {
-                terminal.draw(|f| self.draw(f))?;
+                let drawn = terminal.draw(|f| self.draw(f))?;
+                let shell = self.tab.checked_sub(1).and_then(|i| self.shells.get(i));
+                let wrapped = shell.map(|s| s.wrapped(self.body.height)).unwrap_or_default();
+                let bytes = self.wraps.update(drawn.buffer, self.body, &wrapped)?;
+                if !bytes.is_empty() {
+                    let mut out = std::io::stdout();
+                    out.write_all(&bytes)?;
+                    out.flush()?;
+                }
                 let (rows, cols) = (self.body.height, self.body.width);
                 for s in &mut self.shells {
                     s.resize(rows, cols);
@@ -672,18 +684,18 @@ impl App {
                 n.path.clone()
             };
             Row::new(vec![
-                Cell::from(Line::from(vec![dot, Span::raw(" "), Span::raw(n.name.clone())])),
-                Cell::from(n.ip.to_string()),
-                Cell::from(path),
-                Cell::from(
+                TableCell::from(Line::from(vec![dot, Span::raw(" "), Span::raw(n.name.clone())])),
+                TableCell::from(n.ip.to_string()),
+                TableCell::from(path),
+                TableCell::from(
                     n.rtt_ms
                         .filter(|_| !n.is_self)
                         .map(|r| format!("{r} ms"))
                         .unwrap_or_default(),
                 ),
-                Cell::from(gpu),
-                Cell::from(n.version.clone()),
-                Cell::from(n.tags.join(",")),
+                TableCell::from(gpu),
+                TableCell::from(n.version.clone()),
+                TableCell::from(n.tags.join(",")),
             ])
             .style(if n.online || n.is_self {
                 Style::new()
@@ -760,7 +772,70 @@ impl App {
     }
 }
 
+/// Lines longer than the screen, for our own terminal: drawn row by row it can't know that a row
+/// goes on in the next one, and copying such a line (an invite) would put line breaks into it.
+#[derive(Default)]
+struct Wraps {
+    area: Rect,
+    /// The rows our terminal has as going on: their cells and the first one of the next row.
+    rows: Vec<Option<Vec<Cell>>>,
+}
+
+impl Wraps {
+    /// What to write after a frame was drawn. Rows that didn't change are left alone: writing to
+    /// them would undo a selection.
+    fn update(&mut self, buf: &Buffer, area: Rect, wrapped: &[bool]) -> Result<Vec<u8>> {
+        if self.area != area {
+            // (ratatui has cleared the screen)
+            self.area = area;
+            self.rows = vec![None; area.height as usize];
+        }
+        let mut out = Vec::new();
+        if area.width < 2 {
+            return Ok(out);
+        }
+        for (i, before) in self.rows.iter_mut().enumerate() {
+            let y = area.y + i as u16;
+            let goes_on = i + 1 < area.height as usize && wrapped.get(i) == Some(&true);
+            let now = goes_on.then(|| {
+                let row = (area.left()..area.right()).map(|x| (x, y));
+                row.chain([(area.x, y + 1)]).map(|p| buf[p].clone()).collect::<Vec<_>>()
+            });
+            if *before == now {
+                continue;
+            }
+            // The last character, which may be two columns wide.
+            let mut x = area.right() - 1;
+            if Span::raw(buf[(x - 1, y)].symbol()).width() == 2 {
+                x -= 1;
+            }
+            let mut b = CrosstermBackend::new(&mut out);
+            if goes_on {
+                // The next row's first character right behind it, without moving the cursor: the
+                // terminal wraps the line itself.
+                b.draw([(x, y, &buf[(x, y)]), (x + 1, y, &buf[(area.x, y + 1)])].into_iter())?;
+            } else {
+                // Clearing to the end of the row ends the line there.
+                write!(b, "\x1b[{};{}H\x1b[K", y + 1, x + 1)?;
+                b.draw([(x, y, &buf[(x, y)])].into_iter())?;
+            }
+            *before = now;
+        }
+        if !out.is_empty() {
+            // The cursor stays where the frame put it.
+            out = [b"\x1b7", &out[..], b"\x1b8"].concat();
+        }
+        Ok(out)
+    }
+}
+
 impl Shell {
+    /// Which rows of the screen go on in the next one.
+    fn wrapped(&self, rows: u16) -> Vec<bool> {
+        let p = self.parser.lock().unwrap();
+        (0..rows).map(|r| p.screen().row_wrapped(r)).collect()
+    }
+
     fn scroll_by(&mut self, delta: isize) {
         let mut p = self.parser.lock().unwrap();
         let next = (self.scroll as isize + delta).max(0) as usize;
@@ -809,9 +884,7 @@ fn color(c: vt100::Color) -> Color {
 }
 
 /// The shell's screen into the frame, cell by cell.
-fn draw_screen(f: &mut Frame, area: Rect, s: &Shell) {
-    let parser = s.parser.lock().unwrap();
-    let screen = parser.screen();
+fn draw_cells(f: &mut Frame, area: Rect, screen: &vt100::Screen) {
     let buf = f.buffer_mut();
     for row in 0..area.height {
         for col in 0..area.width {
@@ -838,6 +911,13 @@ fn draw_screen(f: &mut Frame, area: Rect, s: &Shell) {
             }
         }
     }
+}
+
+/// The shell's screen, its cursor, and whether it has ended.
+fn draw_screen(f: &mut Frame, area: Rect, s: &Shell) {
+    let parser = s.parser.lock().unwrap();
+    let screen = parser.screen();
+    draw_cells(f, area, screen);
     if s.exited.load(Ordering::Relaxed) {
         let msg = " session ended - Enter closes this tab ";
         let w = msg.chars().count() as u16;
@@ -935,6 +1015,78 @@ mod tests {
 
     fn k(code: KeyCode, m: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, m)
+    }
+
+    #[test]
+    fn long_lines_stay_one_line() {
+        #[derive(Clone, Default)]
+        struct Written(Arc<Mutex<Vec<u8>>>);
+        impl Write for Written {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(b)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = Written::default();
+        // A shell's screen, drawn into a terminal: both are vt100 screens here.
+        let mut term = ratatui::Terminal::with_options(
+            CrosstermBackend::new(written.clone()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 10, 6)),
+            },
+        )
+        .unwrap();
+        let mut outer = vt100::Parser::new(6, 10, 0);
+        let mut wraps = Wraps::default();
+        let body = Rect::new(0, 1, 10, 4);
+        let mut show = |text: &str| {
+            let mut inner = vt100::Parser::new(4, 10, 0);
+            inner.process(text.as_bytes());
+            let drawn = term
+                .draw(|f| {
+                    draw_cells(f, body, inner.screen());
+                    f.set_cursor_position((3, 5));
+                })
+                .unwrap();
+            let wrapped: Vec<bool> = (0..4).map(|r| inner.screen().row_wrapped(r)).collect();
+            let bytes = wraps.update(drawn.buffer, body, &wrapped).unwrap();
+            outer.process(&std::mem::take(&mut *written.0.lock().unwrap()));
+            outer.process(&bytes);
+            assert_eq!(outer.screen().cursor_position(), (5, 3));
+            for row in 0..4 {
+                for col in 0..10 {
+                    let (a, b) = (
+                        inner.screen().cell(row, col).unwrap(),
+                        outer.screen().cell(row + 1, col).unwrap(),
+                    );
+                    assert_eq!(
+                        (a.contents().trim(), a.fgcolor()),
+                        (b.contents().trim(), b.fgcolor()),
+                        "{row},{col}"
+                    );
+                }
+            }
+            let lines = outer.screen().contents();
+            let lines: Vec<String> = lines.trim().lines().map(|l| l.trim_end().to_string()).collect();
+            (lines, bytes.is_empty())
+        };
+        let long = "$ x\r\n\x1b[31mabcdefghijklmnopqrstuvwxy\x1b[m";
+        assert_eq!(
+            show(long),
+            (vec!["$ x".into(), "abcdefghijklmnopqrstuvwxy".into()], false)
+        );
+        // Nothing new: nothing written, a selection stays.
+        assert!(show(long).1);
+        // The same rows as lines of their own: no longer joined.
+        assert_eq!(
+            show("$ x\r\nabcdefghij\r\nklmnopqrst\r\nuvwxy").0,
+            ["$ x", "abcdefghij", "klmnopqrst", "uvwxy"]
+        );
+        // A wide character at the end of the row.
+        assert_eq!(show("abcdefgh\u{4f60}ijk").0, ["abcdefgh\u{4f60}ijk"]);
+        assert_eq!(show("abcdefghij\r\nk").0, ["abcdefghij", "k"]);
     }
 
     #[test]

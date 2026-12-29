@@ -153,6 +153,7 @@ def xfce(port, token):
     panels_hidden = v.windows == []
     v.send(C_LAUNCH, b"xfce4-terminal")
     v.until(lambda: any("Terminal" in w["title"] for w in v.windows), "the Xfce terminal as a tab", 60)
+    v.until(lambda: any(w["class"] == "xfce4-terminal" for w in v.windows), "the Xfce terminal's class", 5)
     v.settle(2)
     for ch in "echo typed-in-xfce > /tmp/xfce_typed":
         v.key(ord(ch), 1)
@@ -406,6 +407,8 @@ def main():
     first = dict(v.tiles)
     v.send(C_LAUNCH, b"xterm -e sh -c 'cat > /tmp/typed'")
     v.until(lambda: len(v.windows) == 1, "the xterm window")
+    # The viewer copies and pastes with other keys in a terminal.
+    v.until(lambda: v.windows[0]["class"] == "xterm", "the xterm's class", 5)
     v.settle(1.5)
     for ch in "Hello Wörld €!":
         v.key(ord(ch) if ord(ch) < 256 else 0x1000000 + ord(ch), 1)

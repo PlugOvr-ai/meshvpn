@@ -1639,6 +1639,8 @@ struct Client {
 struct Managed {
     win: Window,
     title: String,
+    /// The application (WM_CLASS): terminals copy and paste with other keys.
+    class: String,
     floating: bool,
 }
 
@@ -3040,6 +3042,19 @@ impl Desk {
             .unwrap_or_else(|| format!("window {win:#x}"))
     }
 
+    fn class(&self, win: Window) -> String {
+        // "instance\0class\0"
+        self.conn
+            .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| {
+                let last = r.value.split(|b| *b == 0).rfind(|s| !s.is_empty())?;
+                Some(String::from_utf8_lossy(last).to_lowercase())
+            })
+            .unwrap_or_default()
+    }
+
     /// Dialogs, splash screens and fixed-size windows keep their size (centered); everything
     /// else fills the screen - the browser's tab bar is the task bar.
     fn is_floating(&self, win: Window) -> bool {
@@ -3092,7 +3107,13 @@ impl Desk {
             &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
         )?;
         let title = self.title(win);
-        self.windows.push(Managed { win, title, floating });
+        let class = self.class(win);
+        self.windows.push(Managed {
+            win,
+            title,
+            class,
+            floating,
+        });
         self.place(win)?;
         self.conn.map_window(win)?;
         self.conn.change_property32(
@@ -3271,6 +3292,7 @@ impl Desk {
             windows.push(Managed {
                 win,
                 title: self.title(win),
+                class: self.class(win),
                 floating: false,
             });
         }
@@ -3352,7 +3374,7 @@ impl Desk {
         let list: Vec<serde_json::Value> = self
             .windows
             .iter()
-            .map(|m| serde_json::json!({"id": m.win, "title": m.title, "active": Some(m.win) == self.active}))
+            .map(|m| serde_json::json!({"id": m.win, "title": m.title, "class": m.class, "active": Some(m.win) == self.active}))
             .collect();
         frame(S_WINDOWS, &serde_json::to_vec(&list).unwrap_or_default())
     }

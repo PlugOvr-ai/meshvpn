@@ -487,7 +487,8 @@ applications you want to run.
 * **The viewer** is served by meshvpn on `127.0.0.1` of your machine (with a secret token in the link) and needs no
   plugin. The bar on top lists the windows (click to switch, ✕ to close), **Apps** starts installed applications or any
   command, **Clipboard** shows what was copied on the desktop, ⛶ goes fullscreen (then Ctrl+W & co. go to the desktop).
-  The desktop always matches the size of the browser window.
+  The desktop always matches the size of the browser window. On a Mac, Cmd works as Ctrl (Cmd+C, V, X, A, Z...; in a
+  terminal Cmd+C and V copy and paste, and Ctrl+C stops the program as always).
 * **Files** (in the bar) browses the node's files as the logged-in user: images open in an image viewer (PNG, JPEG,
   GIF, WebP, SVG, BMP, AVIF; ← → through the folder, zoom with the wheel, drag to pan), text files in a preview, any
   file downloads with ⬇, files dropped onto the panel or the desktop are uploaded, and folders can be created,

@@ -19,6 +19,8 @@ import json
 import os
 import pathlib
 import random
+import re
+import runpy
 import shlex
 import string
 import subprocess
@@ -3553,6 +3555,19 @@ def test_desktop_full(lab):
     p = box.sh(f"cd /home/agent && su agent -s /bin/sh -c \"timeout 120 chromium --headless=new --dump-dom '{page}'\"",
                ok=False, timeout=180)
     check("WEBGL-YES" in p.stdout, f"no WebGL in the packed Chromium: {p.stdout[-300:]}{p.stderr[-800:]}")
+    # The viewer's keys in a real browser: a paste is one key press, after the clipboard, and no key stays down.
+    here = os.path.dirname(os.path.abspath(__file__))
+    want = runpy.run_path(f"{here}/fixtures/viewer_keys.py")
+    for kind in ("pc", "mac"):
+        with tempfile.TemporaryDirectory() as tmp:
+            run([sys.executable, f"{here}/fixtures/viewer_keys.py", f"{here}/../../src/desktop/viewer.html", f"{tmp}/keys.html", kind])
+            run(["docker", "cp", f"{tmp}/keys.html", f"{box.c}:/tmp/keys-{kind}.html"])
+        box.sh(f"chmod 644 /tmp/keys-{kind}.html")
+        p = box.sh("cd /home/agent && su agent -s /bin/sh -c 'timeout 120 chromium --headless=new --virtual-time-budget=90000 "
+                   f"--dump-dom file:///tmp/keys-{kind}.html'", ok=False, timeout=180)
+        keys = re.search(r"<title>KEYS (.*) END</title>", p.stdout)
+        check(keys and keys[1] == want[kind.upper()],
+              f"{kind}: keys sent: {keys and keys[1]}\nexpected: {want[kind.upper()]}\n{p.stderr[-500:]}")
     # What the licences of what's inside ask for, and none of the patented codecs.
     box.sh("test -s /opt/meshvpn-desktop-full/README && test -s /opt/meshvpn-desktop-full/THIRD-PARTY-LICENSES.txt "
            "&& ls /opt/meshvpn-desktop-full/licenses | grep -q ^glibc")
